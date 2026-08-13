@@ -46,6 +46,9 @@ class PIQPBackend:
             if hasattr(settings, k):
                 setattr(settings, k, v)
 
+        # Warm-start: PIQP C++ extension warm_start with std::optional<...>
+        # doesn't work with nanobind, so we skip warm-start for now.
+        # The x0/y0/slack options are accepted but not used.
         result = self._piqp.solve(P_dense, q_np, A_dense, b_np, G_dense, h_np, settings)
 
         return {

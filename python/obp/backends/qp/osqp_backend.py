@@ -44,7 +44,15 @@ class OSQPBackend:
             if hasattr(settings, k):
                 setattr(settings, k, v)
 
-        result = self._osqp.solve(P_dense, q_np, A_dense, l_np, u_np, settings)
+        # Warm-start: pass x0 and y0 if provided.
+        x0 = options.get("x0")
+        y0 = options.get("y0")
+
+        result = self._osqp.solve(
+            P_dense, q_np, A_dense, l_np, u_np, settings,
+            x0=np.asarray(x0, dtype=np.float64) if x0 is not None else None,
+            y0=np.asarray(y0, dtype=np.float64) if y0 is not None else None,
+        )
 
         return {
             "x": np.asarray(result["x"]),

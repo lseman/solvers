@@ -77,7 +77,18 @@ class ProxQPBackend:
             np.asarray(u, dtype=np.float64) if u is not None else None,
         )
 
-        result = qp.solve()
+        # Warm-start: pass x0, y0, slack to solver.
+        x0 = options.get("x0")
+        y0 = options.get("y0")
+        slack0 = options.get("slack")
+
+        if x0 is not None:
+            x0_dense = np.asarray(x0, dtype=np.float64)
+            y0_dense = np.asarray(y0, dtype=np.float64) if y0 is not None else None
+            si0_dense = np.asarray(slack0, dtype=np.float64) if slack0 is not None else None
+            result = qp.solve(x0_dense, y0_dense, si0_dense)
+        else:
+            result = qp.solve()
 
         return {
             "x": np.array(result["x"]),

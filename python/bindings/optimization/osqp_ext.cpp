@@ -78,10 +78,19 @@ NB_MODULE(osqp, m) {
                const Eigen::Ref<const sosqp::Vec>& q,
                const Eigen::Ref<const solvers_py::DenseMatrix>& A,
                const Eigen::Ref<const sosqp::Vec>& l,
-               const Eigen::Ref<const sosqp::Vec>& u) {
-                return result_to_dict(solver.solve(to_spmat(P), q, to_spmat(A), l, u));
+               const Eigen::Ref<const sosqp::Vec>& u,
+               const std::optional<sosqp::Vec>& x0,
+               const std::optional<sosqp::Vec>& y0) {
+                return result_to_dict(solver.solve(
+                    to_spmat(P), q, to_spmat(A), l, u,
+                    x0.has_value() ? &*x0 : nullptr,
+                    nullptr,
+                    y0.has_value() ? &*y0 : nullptr));
             },
-            nb::arg("P"), nb::arg("q"), nb::arg("A"), nb::arg("l"), nb::arg("u"));
+            nb::arg("P"), nb::arg("q"), nb::arg("A"),
+            nb::arg("l"), nb::arg("u"),
+            nb::arg("x0") = std::optional<sosqp::Vec>{},
+            nb::arg("y0") = std::optional<sosqp::Vec>{});
 
     m.def(
         "solve",
@@ -90,10 +99,19 @@ NB_MODULE(osqp, m) {
            const Eigen::Ref<const solvers_py::DenseMatrix>& A,
            const Eigen::Ref<const sosqp::Vec>& l,
            const Eigen::Ref<const sosqp::Vec>& u,
-           const sosqp::Settings& settings) {
+           const sosqp::Settings& settings,
+           const std::optional<sosqp::Vec>& x0,
+           const std::optional<sosqp::Vec>& y0) {
             sosqp::sparse_osqp_solver solver(settings);
-            return result_to_dict(solver.solve(to_spmat(P), q, to_spmat(A), l, u));
+            return result_to_dict(solver.solve(
+                to_spmat(P), q, to_spmat(A), l, u,
+                x0.has_value() ? &*x0 : nullptr,
+                nullptr,
+                y0.has_value() ? &*y0 : nullptr));
         },
-        nb::arg("P"), nb::arg("q"), nb::arg("A"), nb::arg("l"), nb::arg("u"),
-        nb::arg("settings") = sosqp::Settings{});
+        nb::arg("P"), nb::arg("q"), nb::arg("A"),
+        nb::arg("l"), nb::arg("u"),
+        nb::arg("settings") = sosqp::Settings{},
+        nb::arg("x0") = std::optional<sosqp::Vec>{},
+        nb::arg("y0") = std::optional<sosqp::Vec>{});
 }

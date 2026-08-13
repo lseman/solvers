@@ -77,6 +77,16 @@ NB_MODULE(piqp, m) {
             nb::arg("P"), nb::arg("q"), nb::arg("A") = nb::none(),
             nb::arg("b") = nb::none(), nb::arg("G") = nb::none(),
             nb::arg("h") = nb::none(), nb::rv_policy::reference_internal)
+        .def("warm_start",
+             [](piqp::piqp_solver& solver,
+                const std::optional<piqp::Vector>& x,
+                const std::optional<piqp::Vector>& y,
+                const std::optional<piqp::Vector>& s) {
+                solver.warm_start(x, y, s);
+            },
+            nb::arg("x") = std::optional<piqp::Vector>{},
+            nb::arg("y") = std::optional<piqp::Vector>{},
+            nb::arg("s") = std::optional<piqp::Vector>{})
         .def("solve", [](piqp::piqp_solver& solver) { return result_to_dict(solver.solve()); });
 
     m.def(

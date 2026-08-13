@@ -161,11 +161,11 @@ NB_MODULE(proxqp, m) {
             nb::arg("b") = nb::none(), nb::arg("C") = nb::none(), nb::arg("l") = nb::none(),
             nb::arg("u") = nb::none(), nb::rv_policy::reference_internal)
         .def("solve", [](proxqp::QP& qp) { return result_to_dict(qp.solve()); })
-        .def(
-            "warm_start",
-            [](proxqp::QP& qp, const Eigen::Ref< const proxqp::Vector >& x,
-               const Eigen::Ref< const proxqp::Vector >& y,
-               const Eigen::Ref< const proxqp::Vector >& z) -> proxqp::QP& {
+        .def("warm_start",
+             [](proxqp::QP& qp,
+                const proxqp::Vector& x,
+                const proxqp::Vector& y,
+                const proxqp::Vector& z) -> proxqp::QP& {
                 return qp.warm_start(x, y, z);
             },
             nb::arg("x"), nb::arg("y"), nb::arg("z"), nb::rv_policy::reference_internal)
