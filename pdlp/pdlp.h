@@ -24,6 +24,8 @@
 #include <cstdio>
 #include <limits>
 #include <string>
+#include <stdexcept>
+#include <vector>
 
 namespace solvers::pdlp {
 
@@ -68,7 +70,11 @@ struct Result {
     double kkt_error_sq = std::numeric_limits< double >::quiet_NaN();
 
     // populated for primal_infeasible / dual_infeasible
+    // For primal infeasibility, ray contains row multipliers y. Bound
+    // multipliers are implicit in -K^T y; dual_ray_obj includes their terms.
     Vec ray;
+    // For iterative certificates: residual / min(1, objective improvement)
+    // after normalizing the ray to unit infinity norm.
     double certificate_quality = std::numeric_limits< double >::quiet_NaN();
     double dual_ray_obj = std::numeric_limits< double >::quiet_NaN();
     double primal_ray_obj = std::numeric_limits< double >::quiet_NaN();
@@ -87,6 +93,43 @@ struct Data {
 };
 
 namespace detail {
+
+// Validate before analytic shortcuts, scaling, or device allocation so all
+// entry points use the same numerical contract.
+inline void validate_problem(const Vec& c, const SpMatCsc& G, const Vec& h,
+                             const SpMatCsc& A, const Vec& b, const Vec& l,
+                             const Vec& u, const Settings& s) {
+    if (G.rows() != h.size() || A.rows() != b.size() || G.cols() != c.size() ||
+        A.cols() != c.size() || l.size() != c.size() || u.size() != c.size())
+        throw std::invalid_argument("pdlp: problem dimensions do not match");
+    if (!c.allFinite() || !h.allFinite() || !b.allFinite())
+        throw std::invalid_argument("pdlp: objective and row RHS values must be finite");
+    for (const SpMatCsc* matrix : {&G, &A}) {
+        for (int j = 0; j < matrix->outerSize(); ++j)
+            for (SpMatCsc::InnerIterator it(*matrix, j); it; ++it)
+                if (!std::isfinite(it.value()))
+                    throw std::invalid_argument("pdlp: matrix entries must be finite");
+    }
+    for (Eigen::Index i = 0; i < l.size(); ++i) {
+        if (std::isnan(l(i)) || std::isnan(u(i)) || l(i) > u(i) ||
+            l(i) == std::numeric_limits<double>::infinity() ||
+            u(i) == -std::numeric_limits<double>::infinity())
+            throw std::invalid_argument("pdlp: invalid variable bounds");
+    }
+    if (std::isnan(s.iteration_limit) || s.iteration_limit < 0 ||
+        std::isnan(s.time_sec_limit) || s.time_sec_limit < 0 ||
+        (std::isinf(s.iteration_limit) && std::isinf(s.time_sec_limit)))
+        throw std::invalid_argument("pdlp: limits must be nonnegative and at least one finite");
+    if (!std::isfinite(s.eps_tol) || s.eps_tol < 0 ||
+        !std::isfinite(s.eps_primal_infeasible) || s.eps_primal_infeasible < 0 ||
+        !std::isfinite(s.eps_dual_infeasible) || s.eps_dual_infeasible < 0)
+        throw std::invalid_argument("pdlp: tolerances must be finite and nonnegative");
+    if (s.ruiz_iterations < 0 || !std::isfinite(s.pock_chambolle_alpha) ||
+        s.pock_chambolle_alpha < 0 || s.pock_chambolle_alpha > 2 ||
+        !std::isfinite(s.primal_weight_update_smoothing) ||
+        s.primal_weight_update_smoothing < 0 || s.primal_weight_update_smoothing > 1)
+        throw std::invalid_argument("pdlp: invalid scaling or weight update settings");
+}
 
 inline double now_sec() {
     using clock = std::chrono::steady_clock;
@@ -207,6 +250,12 @@ inline Vec lambda_for_box(const Vec& x, const Vec& g, const Vec& lower, const Ve
     for (Eigen::Index i = 0; i < x.size(); ++i) {
         bool at_l = std::isfinite(lower(i)) && x(i) <= lower(i) + eps_tol;
         bool at_u = std::isfinite(upper(i)) && x(i) >= upper(i) - eps_tol;
+        // A fixed variable has the entire real line as its bound-normal
+        // space: either sign of reduced cost is canceled by its bounds.
+        if (at_l && at_u && lower(i) == upper(i)) {
+            lam(i) = g(i);
+            continue;
+        }
         if (at_l && at_u) {  // numerically-tight box: pick the closer bound
             const bool closer_l = std::abs(x(i) - lower(i)) <= std::abs(upper(i) - x(i));
             at_l = closer_l;
@@ -280,6 +329,13 @@ struct TerminationOutcome {
     double max_primal_residual = 0.0;
 };
 
+// Rays are normalized to unit infinity norm. Require a small residual in
+// that normalization as well as relative to the improving objective. Dividing
+// only by the objective makes a large c or q accept order-one violations.
+inline double certificate_error(double normalized_residual, double objective_improvement) {
+    return normalized_residual / std::min(1.0, objective_improvement);
+}
+
 // Termination check on the original (unscaled) problem.
 inline TerminationOutcome termination_criteria(const Data& d, const Vec& x_unscaled,
                                                const Vec& y_unscaled, const Vec& Kx_orig,
@@ -292,11 +348,26 @@ inline TerminationOutcome termination_criteria(const Data& d, const Vec& x_unsca
     const double dual_norm_inf = y_unscaled.size() ? y_unscaled.lpNorm< Eigen::Infinity >() : 0.0;
     if (dual_norm_inf > kEpsZero) {
         const Vec y_ray = y_unscaled / dual_norm_inf;
-        const double dual_ray_obj = d.q_orig.dot(y_ray);
+        // Farkas separation: q^T y > sup_{l <= x <= u} (K^T y)^T x.
+        // The box supplies implicit bound multipliers, so K^T y need not
+        // vanish on variables with a finite bound in the required direction.
+        double dual_ray_obj = d.q_orig.dot(y_ray);
+        double dual_residual = 0.0;
+        for (int i = 0; i < d.m1; ++i) {
+            dual_residual = std::max(dual_residual, -y_ray(i));
+        }
+        for (int i = 0; i < d.n; ++i) {
+            const double a = KTy_orig(i) / dual_norm_inf;
+            if (a > 0.0 && std::isfinite(d.u_orig(i))) {
+                dual_ray_obj -= a * d.u_orig(i);
+            } else if (a < 0.0 && std::isfinite(d.l_orig(i))) {
+                dual_ray_obj -= a * d.l_orig(i);
+            } else {
+                dual_residual = std::max(dual_residual, std::abs(a));
+            }
+        }
         if (dual_ray_obj > 0) {
-            const double dual_residual =
-                (KTy_orig / dual_norm_inf).lpNorm< Eigen::Infinity >();
-            const double relative_infeas = dual_residual / dual_ray_obj;
+            const double relative_infeas = certificate_error(dual_residual, dual_ray_obj);
             if (relative_infeas < s.eps_primal_infeasible) {
                 out.status = "primal_infeasible";
                 out.ray = y_ray;
@@ -322,7 +393,18 @@ inline TerminationOutcome termination_criteria(const Data& d, const Vec& x_unsca
             for (int i = d.m1; i < d.m; ++i) {
                 max_primal_residual = std::max(max_primal_residual, std::abs(Kx_ray(i)));
             }
-            const double relative_infeas = max_primal_residual / (-primal_ray_obj);
+            // Recession directions must preserve every finite variable bound.
+            // A two-sided bound forces a zero component; a lower (upper)
+            // bound permits only a nonnegative (nonpositive) component.
+            for (int i = 0; i < d.n; ++i) {
+                if (std::isfinite(d.l_orig(i))) {
+                    max_primal_residual = std::max(max_primal_residual, -x_ray(i));
+                }
+                if (std::isfinite(d.u_orig(i))) {
+                    max_primal_residual = std::max(max_primal_residual, x_ray(i));
+                }
+            }
+            const double relative_infeas = certificate_error(max_primal_residual, -primal_ray_obj);
             if (relative_infeas < s.eps_dual_infeasible) {
                 out.status = "dual_infeasible";
                 out.ray = x_ray;
@@ -425,6 +507,7 @@ inline void finalize_result(const Data& d, const Settings& settings, Result& res
 
 inline Result solve(const Vec& c, const SpMatCsc& G, const Vec& h, const SpMatCsc& A,
                     const Vec& b, const Vec& l, const Vec& u, const Settings& settings = {}) {
+    detail::validate_problem(c, G, h, A, b, l, u, settings);
     const double start_time = detail::now_sec();
     const int m1 = static_cast< int >(G.rows());
     const int m2 = static_cast< int >(A.rows());
@@ -439,10 +522,12 @@ inline Result solve(const Vec& c, const SpMatCsc& G, const Vec& h, const SpMatCs
 
     Result res;
 
+    // Analytic cases use exact signs: with no variables any nonzero
+    // equality RHS is impossible, regardless of the iterative tolerance.
     // trivial: no variables — feasible iff h <= 0 and b = 0
     if (n == 0) {
-        bool feasible = (m1 == 0 || (h.array() <= kEpsZero).all()) &&
-                        (m2 == 0 || (b.cwiseAbs().array() <= kEpsZero).all());
+        bool feasible = (m1 == 0 || (h.array() <= 0.0).all()) &&
+                        (m2 == 0 || (b.array() == 0.0).all());
         res.x = Vec::Zero(0);
         res.y = Vec::Zero(m);
         res.iterations = 0;
@@ -452,10 +537,25 @@ inline Result solve(const Vec& c, const SpMatCsc& G, const Vec& h, const SpMatCs
             res.duality_gap = res.relative_gap = 0.0;
             res.primal_residual = res.dual_residual = res.kkt_error_sq = 0.0;
         } else {
-            Vec y_ray(m);
-            for (int i = 0; i < m1; ++i) y_ray(i) = h(i) > kEpsZero ? 1.0 : 0.0;
-            for (int i = 0; i < m2; ++i) y_ray(m1 + i) = std::abs(b(i)) > kEpsZero ? 1.0 : 0.0;
-            y_ray /= std::max(y_ray.lpNorm< Eigen::Infinity >(), kEpsZero);
+            // A single violating row gives an exact certificate without
+            // cancellation between equality RHS values or overflow in a sum.
+            Vec y_ray = Vec::Zero(m);
+            bool selected = false;
+            for (int i = 0; i < m1; ++i) {
+                if (h(i) > 0.0) {
+                    y_ray(i) = 1.0;
+                    selected = true;
+                    break;
+                }
+            }
+            if (!selected) {
+                for (int i = 0; i < m2; ++i) {
+                    if (b(i) != 0.0) {
+                        y_ray(m1 + i) = b(i) > 0.0 ? 1.0 : -1.0;
+                        break;
+                    }
+                }
+            }
             res.status = "primal_infeasible";
             res.ray = y_ray;
             Vec q(m);
@@ -473,9 +573,9 @@ inline Result solve(const Vec& c, const SpMatCsc& G, const Vec& h, const SpMatCs
     if (m == 0) {
         Vec x_sol(n);
         for (int i = 0; i < n; ++i) {
-            if (c(i) < -kEpsZero) {
+            if (c(i) < 0.0) {
                 x_sol(i) = u(i);
-            } else if (c(i) > kEpsZero) {
+            } else if (c(i) > 0.0) {
                 x_sol(i) = l(i);
             } else {
                 x_sol(i) = std::min(std::max(0.0, l(i)), u(i));
@@ -483,7 +583,7 @@ inline Result solve(const Vec& c, const SpMatCsc& G, const Vec& h, const SpMatCs
         }
         int unbounded_idx = -1;
         for (int i = 0; i < n; ++i) {
-            if ((c(i) < -kEpsZero && std::isinf(u(i))) || (c(i) > kEpsZero && std::isinf(l(i)))) {
+            if ((c(i) < 0.0 && std::isinf(u(i))) || (c(i) > 0.0 && std::isinf(l(i)))) {
                 unbounded_idx = i;
                 break;
             }
@@ -494,6 +594,10 @@ inline Result solve(const Vec& c, const SpMatCsc& G, const Vec& h, const SpMatCs
             Vec x_ray = Vec::Zero(n);
             x_ray(unbounded_idx) = c(unbounded_idx) < 0 ? 1.0 : -1.0;
             res.status = "dual_infeasible";
+            // A ray is not a solution. Return a finite feasible anchor rather
+            // than the infinite bound selected in the objective's direction.
+            for (int i = 0; i < n; ++i)
+                x_sol(i) = std::min(std::max(0.0, l(i)), u(i));
             res.x = x_sol;
             res.ray = x_ray;
             res.primal_ray_obj = c.dot(x_ray);

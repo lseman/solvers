@@ -13,15 +13,16 @@ endif()
 
 # Compiler-specific optimization flags
 if(MSVC)
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /O2 /arch:AVX2 /fp:fast")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /O2 /arch:AVX2 /fp:precise")
 else()
     # GCC/Clang: haswell baseline (covers AVX2/FMA/AVX512 on modern CPUs)
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -march=haswell")
 
     # Optimization: -O3, LTO
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O3")
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-signed-zeros")
-    set(CMAKE_CXX_FLAGS_RELEASE "-Ofast -DNDEBUG")
+    # Bounds use IEEE infinities and numerical safeguards use isfinite/isnan.
+    # Fast-math can eliminate these checks and invalidate solver results.
+    set(CMAKE_CXX_FLAGS_RELEASE "-O3 -DNDEBUG")
 
     # LTO for smaller, faster binaries
     set(CMAKE_INTERPROCEDURAL_OPTIMIZATION ON)
@@ -51,6 +52,10 @@ option(WITH_CUDA "Enable CUDA backend for PDLP" OFF)
 option(WITH_METIS "Enable METIS graph partitioning library" OFF)
 option(WITH_BLAS "Enable BLAS-3 kernels for dense supernodal updates" ON)
 option(BUILD_SOLVER_TESTS "Build solver C++ tests" OFF)
+option(BUILD_SOLVER_SIMD_TESTS "Build SSE2/AVX2/AVX-512 regression tests (requires an AVX-512 host to run)" OFF)
+if(BUILD_SOLVER_SIMD_TESTS AND NOT BUILD_SOLVER_TESTS)
+    message(FATAL_ERROR "BUILD_SOLVER_SIMD_TESTS requires BUILD_SOLVER_TESTS=ON")
+endif()
 
 include(FetchContent)
 
@@ -132,6 +137,11 @@ target_compile_features(solvers_headers INTERFACE cxx_std_20)
 if(WITH_BLAS)
     find_package(BLAS)
     if(BLAS_FOUND)
+        # Some platforms provide the CBLAS API in a separate library.
+        find_library(SOLVERS_CBLAS_LIBRARY NAMES cblas)
+        if(SOLVERS_CBLAS_LIBRARY)
+            target_link_libraries(solvers_headers INTERFACE ${SOLVERS_CBLAS_LIBRARY})
+        endif()
         target_link_libraries(solvers_headers INTERFACE BLAS::BLAS)
         target_compile_definitions(solvers_headers INTERFACE LINSYS_HAS_BLAS=1)
     else()
@@ -255,6 +265,10 @@ if(BUILD_IPM)
         LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
     )
     list(APPEND SOLVER_TARGETS ipm_ext)
+    nanobind_add_module(ipm_qd python/bindings/optimization/ipm_qd_ext.cpp)
+    target_link_libraries(ipm_qd PRIVATE solvers_headers)
+    set_target_properties(ipm_qd PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+    list(APPEND SOLVER_TARGETS ipm_qd)
 
 endif()
 
@@ -341,6 +355,17 @@ install(
 if(BUILD_SOLVER_TESTS)
     enable_testing()
 
+    add_executable(test_ipm_presolve tests/test_ipm_presolve.cpp)
+    target_link_libraries(test_ipm_presolve PRIVATE solvers_headers)
+    add_test(NAME ipm_presolve COMMAND test_ipm_presolve)
+    add_executable(test_ipm_linear_system tests/test_ipm_linear_system.cpp)
+    target_link_libraries(test_ipm_linear_system PRIVATE solvers_headers)
+    add_test(NAME ipm_linear_system COMMAND test_ipm_linear_system)
+
+    add_executable(test_ordering_contract tests/test_ordering_contract.cpp)
+    target_link_libraries(test_ordering_contract PRIVATE solvers_headers)
+    add_test(NAME ordering_contract COMMAND test_ordering_contract)
+
     add_executable(test_supernodes tests/test_supernodes.cpp)
     target_link_libraries(test_supernodes PRIVATE solvers_headers)
     add_test(NAME supernodes COMMAND test_supernodes)
@@ -352,6 +377,84 @@ if(BUILD_SOLVER_TESTS)
     add_executable(test_ip_solver tests/test_ip_solver.cpp src/ipm/ip_solver.cpp)
     target_link_libraries(test_ip_solver PRIVATE solvers_headers stdexec)
     add_test(NAME ip_solver COMMAND test_ip_solver)
+endif()
+
+if(BUILD_SOLVER_TESTS)
+    add_executable(test_simd_kernels tests/test_simd_kernels.cpp)
+    target_link_libraries(test_simd_kernels PRIVATE solvers_headers)
+    add_test(NAME simd_kernels COMMAND test_simd_kernels)
+
+    add_executable(test_ldlt_state tests/test_ldlt_state.cpp)
+    target_link_libraries(test_ldlt_state PRIVATE solvers_headers)
+    add_test(NAME ldlt_state COMMAND test_ldlt_state)
+
+    add_executable(test_ldlt_pattern_reuse tests/test_ldlt_pattern_reuse.cpp)
+    target_link_libraries(test_ldlt_pattern_reuse PRIVATE solvers_headers)
+    add_test(NAME ldlt_pattern_reuse COMMAND test_ldlt_pattern_reuse)
+
+    add_executable(test_supernodal_numerics tests/test_supernodal_numerics.cpp)
+    target_link_libraries(test_supernodal_numerics PRIVATE solvers_headers)
+    add_test(NAME supernodal_numerics COMMAND test_supernodal_numerics)
+
+    if(BUILD_SOLVER_SIMD_TESTS)
+        if(NOT CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" OR
+           NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+            message(FATAL_ERROR "SIMD regression variants require GCC/Clang on x86-64")
+        endif()
+        foreach(isa IN ITEMS sse2 avx2 avx512)
+            if(isa STREQUAL "sse2")
+                set(test_arch x86-64)
+            elseif(isa STREQUAL "avx2")
+                set(test_arch haswell)
+            else()
+                set(test_arch skylake-avx512)
+            endif()
+            foreach(suite IN ITEMS simd_kernels ldlt_pattern_reuse supernodal_numerics)
+                set(variant test_${suite}_${isa})
+                add_executable(${variant} tests/test_${suite}.cpp)
+                target_link_libraries(${variant} PRIVATE solvers_headers)
+                target_compile_options(${variant} PRIVATE -march=${test_arch})
+                add_test(NAME ${suite}_${isa} COMMAND ${variant})
+                set_tests_properties(${suite}_${isa} PROPERTIES LABELS "simd;${isa}")
+            endforeach()
+        endforeach()
+    endif()
+
+    add_executable(test_pdlp_numerics tests/test_pdlp_numerics.cpp)
+    target_link_libraries(test_pdlp_numerics PRIVATE solvers_headers)
+    add_test(NAME pdlp_numerics COMMAND test_pdlp_numerics)
+
+    add_executable(test_klu_numerics tests/test_klu_numerics.cpp linear_system/klu/klu_impl.cpp)
+    target_link_libraries(test_klu_numerics PRIVATE solvers_headers)
+    add_test(NAME klu_numerics COMMAND test_klu_numerics)
+
+    add_executable(test_osqp_numerics tests/test_osqp_numerics.cpp)
+    target_link_libraries(test_osqp_numerics PRIVATE solvers_headers)
+    add_test(NAME osqp_numerics COMMAND test_osqp_numerics)
+
+    add_executable(test_piqp_updates tests/test_piqp_updates.cpp)
+    target_link_libraries(test_piqp_updates PRIVATE solvers_headers)
+    add_test(NAME piqp_updates COMMAND test_piqp_updates)
+
+    add_executable(test_qdldl_refinement tests/test_qdldl_refinement.cpp)
+    target_link_libraries(test_qdldl_refinement PRIVATE solvers_headers)
+    add_test(NAME qdldl_refinement COMMAND test_qdldl_refinement)
+
+    if(BUILD_PDLP AND WITH_CUDA)
+        add_executable(test_pdlp_numerics_cuda
+            tests/test_pdlp_numerics.cpp src/pdlp/pdlp_cuda.cu)
+        target_compile_definitions(test_pdlp_numerics_cuda PRIVATE TEST_PDLP_CUDA)
+        target_link_libraries(test_pdlp_numerics_cuda PRIVATE
+            solvers_headers CUDA::cudart CUDA::cusparse CUDA::cublas)
+        if(NOT MSVC)
+            target_compile_options(test_pdlp_numerics_cuda PRIVATE
+                $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-march=haswell>)
+        endif()
+        set_target_properties(test_pdlp_numerics_cuda PROPERTIES
+            INTERPROCEDURAL_OPTIMIZATION OFF)
+        add_test(NAME pdlp_numerics_cuda COMMAND test_pdlp_numerics_cuda)
+        set_tests_properties(pdlp_numerics_cuda PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
 endif()
 
 if(BUILD_SOLVER_BENCHMARKS)

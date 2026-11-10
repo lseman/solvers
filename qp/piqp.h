@@ -12,23 +12,32 @@
 ///   - Predictor-corrector step with centrality correction (sigma)
 ///   - Proximal-center updates for improved robustness
 ///   - Fraction-to-boundary rule with margin (tau ≈ 0.995)
-///   - Pattern-reuse LLT factorizations (Ψ = P + ρI + (1/δ)AᵀA + GᵀWG)
+///   - Pattern-reuse LLT factorizations (Ψ = P + ρI + (1/δ)AᵀM⁻¹A + GᵀWG)
+///   - Equilibrated pivoted augmented Newton solve if reduced factorization fails
 ///   - Warm-start support for iterative SQP loops
 ///   - Adaptive penalty scaling (rho, delta)
 ///
-/// Note: Assumes sparse P, A, G. Scaling must be applied by user.
+/// Note: Assumes sparse P, A, G. Constraint proximal terms use row metrics;
+/// general variable/cost scaling must be applied by the user.
 
 #pragma once
 #include "qp/common/problem.h"
 
 #include <Eigen/Dense>
 #include <Eigen/Sparse>
+#include <Eigen/SparseLU>
+#include "../linear_system/common/linear_solve_quality.h"
+#include "../linear_system/common/kkt_equilibration.h"
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <iostream>
 #include <limits>
 #include <optional>
+#include <stdexcept>
 #include <vector>
+#include <cstdint>
+#include <utility>
 
 namespace piqp {
 
@@ -55,9 +64,10 @@ struct PIQPSettings {
     bool verbose = false;  /// print iteration summary
 
     /// Slack/multiplier lower bound
-    double min_slack = 1e-16;  /// clamp s, z ≥ min_slack to preserve strict positivity
+    double min_slack = 1e-16;  /// positivity floor in row-normalized slack/dual units
 
-    // Note: PIQP does not implement scaling internally (unlike OSQP).
+    // Constraint proximal terms use row metrics; general Ruiz/cost scaling
+    // is not implemented internally (unlike OSQP).
     // Scaling must be applied to P,q,A,b,G,h before calling setup().
     // These fields are kept for API compatibility only.
     bool scale = false;
@@ -75,7 +85,7 @@ struct PIQPResiduals {
 
 /// Solution and iteration statistics.
 struct PIQPResult {
-    std::string status;  /// "solved", "max_iter", etc.
+    std::string status;  /// "solved", "max_iter", "numerical_error"
     int iterations = 0;
     Vector x;  /// primal solution
     Vector s;  /// slack variables (s ≥ 0)
@@ -84,21 +94,28 @@ struct PIQPResult {
 
     double obj_val = 0.0;  /// ½xᵀPx + qᵀx
     PIQPResiduals residuals;  /// constraint violation, stationarity, duality gap
+    std::uint64_t augmented_factorizations = 0, augmented_solves = 0; // successful LU factors / triangular solves
+    double max_augmented_backward_error = 0.; // maximum accepted componentwise error against the unscaled KKT
 };
 
 /// Interior-point solver for convex QPs (sparse matrices only).
 class piqp_solver {
    public:
     explicit piqp_solver(const PIQPSettings& settings = PIQPSettings{})
-        : settings_(settings) {}
+        : settings_(settings) {
+        validateSettings_(settings_);
+    }
 
     /// Configure problem: minimize ½xᵀPx + qᵀx s.t. Ax=b, Gx≤h.
-    /// Any constraint may be nullopt (omitted). Pattern analyzed at setup time.
+    /// Constraint blocks may be omitted; each supplied matrix requires its RHS.
+    /// Pattern analyzed at setup time.
     piqp_solver& setup(const SparseMatrix& P, const Vector& q,
                       const std::optional<SparseMatrix>& A = std::nullopt,
                       const std::optional<Vector>& b = std::nullopt,
                       const std::optional<SparseMatrix>& G = std::nullopt,
                       const std::optional<Vector>& h = std::nullopt) {
+        validateProblem(P, q, A ? &*A : nullptr, b ? &*b : nullptr,
+                        G ? &*G : nullptr, h ? &*h : nullptr);
         n_ = static_cast<int>(q.size());
         P_ = P;  // assumed symmetric; Ψ uses lower triangle via LLT
         q_ = q;
@@ -125,6 +142,8 @@ class piqp_solver {
             m_ = 0;
         }
 
+        cacheInequalityMetric_();
+
         // Parameters
         delta_ = settings_.delta_init;
         rho_ = settings_.rho_init;
@@ -136,8 +155,8 @@ class piqp_solver {
         else
             y_.resize(0);
         if (m_ > 0) {
-            s_ = Vector::Constant(m_, 1.0);
-            z_ = Vector::Constant(m_, 1.0);
+            s_ = inequality_scale_;
+            z_ = inequality_scale_.cwiseInverse();
         } else {
             s_.resize(0);
             z_.resize(0);
@@ -154,22 +173,7 @@ class piqp_solver {
         else
             nu_.resize(0);
 
-        // Precompute AᵀA (pattern and values fixed)
-        if (p_ > 0) {
-            AtA_ = A_.transpose() * A_;
-            AtA_.makeCompressed();
-        } else {
-            AtA_.resize(0, 0);
-            AtA_.data().squeeze();
-        }
-
-        // Save originals for objective and final residual report
-        P_orig_ = P_;
-        q_orig_ = q_;
-        A_orig_ = A_;
-        b_orig_ = b_;
-        G_orig_ = G_;
-        h_orig_ = h_;
+        cacheEqualityGram_();
 
         // Prepare Ψ pattern once (pattern = P ∪ AᵀA ∪ GᵀG ∪ I)
         buildPsiPattern_();
@@ -180,6 +184,8 @@ class piqp_solver {
     /// Run the predictor-corrector interior-point algorithm.
     /// Returns PIQPResult with solution, status, and residuals.
     PIQPResult solve() {
+        augmented_factorizations_=augmented_solves_=0;
+        max_augmented_backward_error_=0.;
         std::string status = "max_iter";
         int iters = settings_.max_iter;
 
@@ -218,21 +224,34 @@ class piqp_solver {
             if (m_ > 0) rx_aff.noalias() -= G_.transpose() * z_;
 
             if (p_ > 0)
-                ry_aff = -(Ax + delta_ * (lambda_ - y_) - b_);
+                ry_aff = -(Ax + delta_ * equality_metric_.cwiseProduct(lambda_ - y_) - b_);
             else
                 ry_aff.resize(0);
 
             if (m_ > 0) {
-                rz_aff = -(Gx + delta_ * (nu_ - z_) - h_ + s_);
+                rz_aff = -(Gx + delta_ * inequality_metric_.cwiseProduct(nu_ - z_) - h_ + s_);
                 rs_aff = -(s_.cwiseProduct(z_));
             } else {
                 rz_aff.resize(0);
                 rs_aff.resize(0);
             }
 
-            // Predictor (reuse symbolic Ψ)
+            // The predictor and corrector differ only in their RHS. Assemble
+            // and factorize the reduced matrix once for both directions.
+            if (!factorizePsiNewton_(lambda_weights, inv_delta)) {
+                status = "numerical_error";
+                iters = iter_;
+                break;
+            }
             solvePsiNewton_(rx_aff, ry_aff, rz_aff, rs_aff, lambda_weights,
                             inv_delta, dx_aff, dy_aff, dz_aff, ds_aff);
+
+            if (!dx_aff.allFinite() || !dy_aff.allFinite() ||
+                !dz_aff.allFinite() || !ds_aff.allFinite()) {
+                status = "numerical_error";
+                iters = iter_;
+                break;
+            }
 
             // Fraction-to-boundary & sigma
             const double alpha_aff = fractionToBoundary(s_, ds_aff, z_, dz_aff);
@@ -257,9 +276,23 @@ class piqp_solver {
                 rs_cor.resize(0);
             }
 
-            // Corrector (same Ψ pattern, new numeric)
-            solvePsiNewton_(rx_aff, ry_aff, rz_aff, rs_cor, lambda_weights,
-                            inv_delta, dx_cor, dy_cor, dz_cor, ds_cor);
+            // Without inequalities the corrector RHS is identical.
+            if (m_ == 0) {
+                dx_cor = dx_aff;
+                dy_cor = dy_aff;
+                dz_cor = dz_aff;
+                ds_cor = ds_aff;
+            } else {
+                solvePsiNewton_(rx_aff, ry_aff, rz_aff, rs_cor, lambda_weights,
+                                inv_delta, dx_cor, dy_cor, dz_cor, ds_cor);
+            }
+
+            if (!dx_cor.allFinite() || !dy_cor.allFinite() ||
+                !dz_cor.allFinite() || !ds_cor.allFinite()) {
+                status = "numerical_error";
+                iters = iter_;
+                break;
+            }
 
             // -------- Take step (separate primal and dual steps per PIQP) --------
             // Calculate step in the non-negative orthant for s and z separately
@@ -274,13 +307,30 @@ class piqp_solver {
             const double primal_step = alpha_s * settings_.tau;
             const double dual_step = alpha_z * settings_.tau;
 
+            // Validate all candidate iterates before committing any component.
+            if (!(x_ + primal_step * dx_cor).allFinite() ||
+                !(y_ + dual_step * dy_cor).allFinite() ||
+                !(s_ + primal_step * ds_cor).allFinite() ||
+                !(z_ + dual_step * dz_cor).allFinite()) {
+                status = "numerical_error";
+                iters = iter_;
+                break;
+            }
+
             x_ += primal_step * dx_cor;
             if (p_ > 0) y_ += dual_step * dy_cor;
             if (m_ > 0) {
                 s_ += primal_step * ds_cor;
                 z_ += dual_step * dz_cor;
-                s_ = s_.array().max(settings_.min_slack);
-                z_ = z_.array().max(settings_.min_slack);
+                s_ = s_.cwiseMax(settings_.min_slack * inequality_scale_);
+                z_ = z_.cwiseMax(settings_.min_slack * inequality_scale_.cwiseInverse());
+            }
+
+            // An unrepresentable gap cannot certify convergence.
+            if (!std::isfinite(dualityGap())) {
+                status = "numerical_error";
+                iters = iter_ + 1;
+                break;
             }
 
             // Termination
@@ -293,11 +343,29 @@ class piqp_solver {
             // Algorithm 2 updates
             auto [p_new, d_new] = measuresPkDk();
             const double sz_new = (m_ > 0) ? s_.dot(z_) : sz_prev;
-            const double r = (m_ == 0) ? 0.0
-                                       : std::abs(sz_prev - sz_new) /
-                                             std::max(std::abs(sz_prev), 1e-30);
+            // Equality-only problems have no complementarity signal. Reduce
+            // their proximal penalties geometrically instead of retaining the
+            // initial regularization indefinitely (which stalls small rows).
+            // Only a decrease in complementarity represents progress. An
+            // increase can be arbitrarily large during infeasible-start steps;
+            // taking its absolute relative change makes the penalty factors
+            // negative and prematurely collapses both penalties to their floors.
+            const double reduction =
+                (sz_prev>0. && sz_new>=0. && sz_new<sz_prev) ? 1.-sz_new/sz_prev : 0.;
+            // A geometric reduction also removes proximal bias when
+            // complementarity stalls or grows after a problem update. The
+            // progress signal can accelerate this reduction, never reverse it
+            // or make its factor negative.
+            const double r = (m_ == 0) ? 0.5 : std::max(0.5, reduction);
 
-            if (p_new <= 0.95 * p_prev) {
+            // Without inequalities there is no complementarity reduction to
+            // drive the penalty updates. Take a proximal-point step by moving
+            // both centers; otherwise a transient increase in stationarity
+            // can freeze xi at its initial value and leave a rho*x bias.
+            // Once a residual is already below the absolute stopping
+            // tolerance, roundoff need not provide another 5% decrease.
+            // Keep moving its proximal center so complementarity can close.
+            if (m_ == 0 || p_new <= std::max(0.95 * p_prev, settings_.eps_abs)) {
                 if (p_ > 0) lambda_ = y_;
                 if (m_ > 0) nu_ = z_;
                 delta_ = (1.0 - r) * delta_;
@@ -305,7 +373,7 @@ class piqp_solver {
                 delta_ = (1.0 - r / 3.0) * delta_;
             }
 
-            if (d_new <= 0.95 * d_prev) {
+            if (m_ == 0 || d_new <= std::max(0.95 * d_prev, settings_.eps_abs)) {
                 xi_ = x_;
                 rho_ = (1.0 - r) * rho_;
             } else {
@@ -328,8 +396,8 @@ class piqp_solver {
         // Objective
         double obj_val = 0.0;
         if (n_ > 0) {
-            Vector Px = P_orig_ * x_;
-            obj_val = 0.5 * x_.dot(Px) + q_orig_.dot(x_);
+            Vector Px = P_ * x_;
+            obj_val = 0.5 * x_.dot(Px) + q_.dot(x_);
         }
 
         // Residuals for report
@@ -350,8 +418,15 @@ class piqp_solver {
             (m_ > 0) ? r_ineq_final.lpNorm<Eigen::Infinity>() : 0.0;
         R.residuals.stat_inf = r_stat_final.lpNorm<Eigen::Infinity>();
         R.residuals.gap = std::abs(dualityGap());
+        R.augmented_factorizations=augmented_factorizations_;
+        R.augmented_solves=augmented_solves_;
+        R.max_augmented_backward_error=max_augmented_backward_error_;
 
-        status_ = status;
+        if (!std::isfinite(R.obj_val) || !std::isfinite(R.residuals.eq_inf) ||
+            !std::isfinite(R.residuals.ineq_inf) || !std::isfinite(R.residuals.stat_inf) ||
+            !std::isfinite(R.residuals.gap))
+            R.status = "numerical_error";
+        status_ = R.status;
         return R;
     }
 
@@ -373,21 +448,21 @@ class piqp_solver {
                            const std::optional<Vector>& z = std::nullopt,
                            const std::optional<Vector>& s = std::nullopt,
                            bool copy_to_prox_centers = true) {
+        validateWarmVector_(x, n_);
+        validateWarmVector_(y, p_);
+        validateWarmVector_(z, m_);
+        validateWarmVector_(s, m_);
         if (x) {
-            if (int(x->size()) != n_) return *this;
             x_ = *x;
         }
         if (p_ > 0 && y) {
-            if (int(y->size()) != p_) return *this;
             y_ = *y;
         }
         if (m_ > 0 && z) {
-            if (int(z->size()) != m_) return *this;
-            z_ = z->array().max(settings_.min_slack);
+            z_ = z->cwiseMax(settings_.min_slack * inequality_scale_.cwiseInverse());
         }
         if (m_ > 0 && s) {
-            if (int(s->size()) != m_) return *this;
-            s_ = s->array().max(settings_.min_slack);
+            s_ = s->cwiseMax(settings_.min_slack * inequality_scale_);
         }
         if (copy_to_prox_centers) {
             xi_ = x_;
@@ -401,17 +476,17 @@ class piqp_solver {
     piqp_solver& set_prox_centers(const std::optional<Vector>& xi,
                                  const std::optional<Vector>& lambda,
                                  const std::optional<Vector>& nu) {
+        validateWarmVector_(xi, n_);
+        validateWarmVector_(lambda, p_);
+        validateWarmVector_(nu, m_);
         if (xi) {
-            assert(int(xi->size()) == n_);
             xi_ = *xi;
         }
         if (p_ > 0 && lambda) {
-            assert(int(lambda->size()) == p_);
             lambda_ = *lambda;
         }
         if (m_ > 0 && nu) {
-            assert(int(nu->size()) == m_);
-            nu_ = nu->array().max(settings_.min_slack);
+            nu_ = nu->cwiseMax(settings_.min_slack * inequality_scale_.cwiseInverse());
         }
         return *this;
     }
@@ -429,14 +504,17 @@ class piqp_solver {
 
     // Quick knobs to reset proximal penalties before a new solve
     piqp_solver& set_prox_params(double rho, double delta) {
+        if (!std::isfinite(rho) || !std::isfinite(delta) || rho < 0. || delta < 0.)
+            throw std::invalid_argument("PIQP: proximal penalties must be finite and nonnegative");
         rho_ = std::max(rho, settings_.rho_floor);
         delta_ = std::max(delta, settings_.delta_floor);
         return *this;
     }
 
     // ---- Numeric update for SQP loops (pattern-stable fast path) ----
-    // Update values of P,q,A,b,G,h. If same_pattern=true (default), we REUSE
-    // the analyzed pattern of Ψ; else we rebuild it (one-time analyzePattern).
+    // Update values of P,q,A,b,G,h. same_pattern=true attempts symbolic reuse
+    // after verifying matrix structure; a structural change rebuilds Ψ.
+    // same_pattern=false forces symbolic analysis even if the pattern matches.
     piqp_solver& update_values(
         const SparseMatrix& P, const Vector& q,
         const std::optional<SparseMatrix>& A = std::nullopt,
@@ -444,7 +522,12 @@ class piqp_solver {
         const std::optional<SparseMatrix>& G = std::nullopt,
         const std::optional<Vector>& h = std::nullopt,
         bool same_pattern = true) {
-        assert(int(q.size()) == n_);
+        if (q.size() != n_)
+            throw std::invalid_argument("PIQP: update cannot change the number of variables");
+        validateProblem(P, q, A ? &*A : &A_, b ? &*b : &b_,
+                        G ? &*G : &G_, h ? &*h : &h_);
+        const bool rebuild_pattern = !same_pattern || !sameSparsity(P_, P) ||
+            (A && !sameSparsity(A_, *A)) || (G && !sameSparsity(G_, *G));
         P_ = P;
         q_ = q;
 
@@ -465,29 +548,84 @@ class piqp_solver {
             h_ = *h;
         }
 
-        // Recompute AᵀA numerically; pattern unchanged if A's pattern
-        // unchanged.
-        if (p_ > 0) {
-            AtA_ = A_.transpose() * A_;
-            AtA_.makeCompressed();
-        } else {
-            AtA_.resize(0, 0);
-            AtA_.data().squeeze();
-        }
+        // A RHS/cost/Hessian-only update leaves the equality metric valid.
+        if (A) cacheEqualityGram_();
+        if (G) cacheInequalityMetric_();
 
-        // Optionally rebuild Ψ pattern if sparsity changed
-        if (!same_pattern) {
+        if (rebuild_pattern) {
             psi_symbolic_done_ = false;
             buildPsiPattern_();
         }
 
         // Ensure sizes of iterates & prox centers remain consistent
         resize_iterates_if_needed_();
+        // Retain the primal-dual warm start, but restart the proximal schedule
+        // for the new problem. Inheriting floor-level penalties and stale
+        // centers can leave a nonzero regularization bias that never improves.
+        rho_ = settings_.rho_init;
+        delta_ = settings_.delta_init;
+        xi_ = x_;
+        lambda_ = y_;
+        nu_ = z_;
 
         return *this;
     }
 
    private:
+    // InnerIterator covers both compressed and uncompressed Eigen storage.
+    static bool sameSparsity(const SparseMatrix& left, const SparseMatrix& right) {
+        if (left.rows() != right.rows() || left.cols() != right.cols() ||
+            left.nonZeros() != right.nonZeros()) return false;
+        for (int j = 0; j < left.outerSize(); ++j) {
+            SparseMatrix::InnerIterator a(left, j), b(right, j);
+            for (; a && b; ++a, ++b)
+                if (a.row() != b.row()) return false;
+            if (a || b) return false;
+        }
+        return true;
+    }
+
+    static void validateSettings_(const PIQPSettings& s) {
+        auto nonnegative = [](double value) { return std::isfinite(value) && value >= 0.; };
+        auto positive = [](double value) { return std::isfinite(value) && value > 0.; };
+        if (!nonnegative(s.eps_abs) || !nonnegative(s.eps_rel) || s.max_iter < 0)
+            throw std::invalid_argument("PIQP: tolerances must be finite and nonnegative; max_iter must be nonnegative");
+        if (!nonnegative(s.rho_init) || !nonnegative(s.rho_floor) || s.rho_floor > s.rho_init ||
+            !positive(s.delta_init) || !positive(s.delta_floor) || s.delta_floor > s.delta_init ||
+            !std::isfinite(1. / s.delta_floor))
+            throw std::invalid_argument("PIQP: invalid proximal penalty settings");
+        if (!std::isfinite(s.tau) || s.tau <= 0. || s.tau >= 1.)
+            throw std::invalid_argument("PIQP: tau must be finite and strictly between zero and one");
+        if (!nonnegative(s.reg_eps) || !positive(s.min_slack))
+            throw std::invalid_argument("PIQP: regularization must be finite and nonnegative; min_slack must be finite and positive");
+    }
+
+    static void validateWarmVector_(const std::optional<Vector>& value, int size) {
+        if (value && (value->size() != size || !value->allFinite()))
+            throw std::invalid_argument("PIQP: warm-start vector must have matching size and finite entries");
+    }
+
+    static void validateProblem(const SparseMatrix& P, const Vector& q,
+                                const SparseMatrix* A, const Vector* b,
+                                const SparseMatrix* G, const Vector* h) {
+        if (P.rows() != q.size() || P.cols() != q.size())
+            throw std::invalid_argument("PIQP: P dimensions must match q");
+        if (bool(A) != bool(b) || bool(G) != bool(h))
+            throw std::invalid_argument("PIQP: constraint matrices and RHS vectors must be supplied together");
+        if ((A && (A->cols() != q.size() || A->rows() != b->size())) ||
+            (G && (G->cols() != q.size() || G->rows() != h->size())))
+            throw std::invalid_argument("PIQP: constraint dimensions do not match");
+        if (!q.allFinite() || (b && !b->allFinite()) || (h && !h->allFinite()))
+            throw std::invalid_argument("PIQP: vectors must be finite");
+        for (const SparseMatrix* matrix : {&P, A, G}) {
+            if (!matrix) continue;
+            for (int j = 0; j < matrix->outerSize(); ++j)
+                for (SparseMatrix::InnerIterator it(*matrix, j); it; ++it)
+                    if (!std::isfinite(it.value()))
+                        throw std::invalid_argument("PIQP: matrix entries must be finite");
+        }
+    }
+
     void resize_iterates_if_needed_() {
         if (int(x_.size()) != n_) x_.setZero(n_);
         if (p_ > 0) {
@@ -498,10 +636,10 @@ class piqp_solver {
             lambda_.resize(0);
         }
         if (m_ > 0) {
-            if (int(s_.size()) != m_) s_ = Vector::Constant(m_, 1.0);
-            if (int(z_.size()) != m_) z_ = Vector::Constant(m_, 1.0);
-            s_ = s_.array().max(settings_.min_slack);
-            z_ = z_.array().max(settings_.min_slack);
+            if (int(s_.size()) != m_) s_ = inequality_scale_;
+            if (int(z_.size()) != m_) z_ = inequality_scale_.cwiseInverse();
+            s_ = s_.cwiseMax(settings_.min_slack * inequality_scale_);
+            z_ = z_.cwiseMax(settings_.min_slack * inequality_scale_.cwiseInverse());
             if (int(nu_.size()) != m_) nu_ = z_;
         } else {
             s_.resize(0);
@@ -519,12 +657,10 @@ class piqp_solver {
     Vector q_, b_, h_;
     int n_ = 0, p_ = 0, m_ = 0;
 
-    // copies for objective/residuals
-    SparseMatrix P_orig_, A_orig_, G_orig_;
-    Vector q_orig_, b_orig_, h_orig_;
-
     // precomputed
-    SparseMatrix AtA_;  // AᵀA (pattern/values fixed)
+    SparseMatrix AtA_;  // Aᵀ M^{-1} A, with row metric M
+    Vector equality_metric_, equality_inv_metric_;
+    Vector inequality_scale_, inequality_metric_;
 
     // iterates
     Vector x_, s_, y_, z_;
@@ -539,8 +675,15 @@ class piqp_solver {
     bool psi_symbolic_done_ = false;
     Eigen::SimplicialLLT<SparseMatrix, Eigen::Lower> chol_;
     SparseMatrix psi_pattern_;  // pattern-only matrix (no numerical values)
+    SparseMatrix augmented_matrix_;
+    Eigen::SparseLU<SparseMatrix> augmented_lu_;
+    std::vector<int> augmented_exponents_;
+    bool augmented_active_=false, augmented_symbolic_done_=false;
+    std::uint64_t augmented_factorizations_=0,augmented_solves_=0;
+    double max_augmented_backward_error_=0.;
 
     void buildPsiPattern_() {
+        augmented_active_=augmented_symbolic_done_=false;
         // Pattern = P ∪ AᵀA ∪ GᵀG ∪ I
         SparseMatrix I(n_, n_);
         I.setIdentity();
@@ -581,12 +724,50 @@ class piqp_solver {
         psi_symbolic_done_ = true;
     }
 
-    // Assemble numeric Ψ and solve reduced Newton system with reused symbolic
-    // factor
-    void solvePsiNewton_(const Vector& rx, const Vector& ry, const Vector& rz,
-                         const Vector& rs, const Vector& lambda_weights,
-                         double inv_delta, Vector& dx, Vector& dy, Vector& dz,
-                         Vector& ds) {
+    // Assemble and factor numeric Ψ once per predictor-corrector iteration.
+    // A diagonal dual-proximal metric makes the equality Newton equations
+    // invariant to row units: M_ii = ||A_i||_inf^2. Original data, duals and
+    // stopping residuals retain their public units. Zero rows use unit weight.
+    void cacheEqualityGram_() {
+        Vector row_scale = Vector::Zero(p_);
+        for (int j = 0; j < A_.outerSize(); ++j)
+            for (SparseMatrix::InnerIterator it(A_, j); it; ++it)
+                row_scale[it.row()] = std::max(row_scale[it.row()], std::abs(it.value()));
+        equality_metric_.resize(p_);
+        equality_inv_metric_.resize(p_);
+        for (int i = 0; i < p_; ++i) {
+            const double scale = row_scale[i] == 0. ? 1. :
+                std::clamp(row_scale[i], 1e-75, 1e75); // keep squared weights representable
+            row_scale[i] = scale;
+            equality_metric_[i] = scale * scale;
+            equality_inv_metric_[i] = (1. / scale) / scale;
+        }
+        if (p_ == 0) {
+            AtA_.resize(0, 0);
+            AtA_.data().squeeze();
+            return;
+        }
+        SparseMatrix normalized = A_;
+        for (int j = 0; j < normalized.outerSize(); ++j)
+            for (SparseMatrix::InnerIterator it(normalized, j); it; ++it)
+                it.valueRef() /= row_scale[it.row()];
+        AtA_ = normalized.transpose() * normalized;
+        AtA_.makeCompressed();
+    }
+
+    void cacheInequalityMetric_() {
+        inequality_scale_ = Vector::Zero(m_);
+        for (int j = 0; j < G_.outerSize(); ++j)
+            for (SparseMatrix::InnerIterator it(G_, j); it; ++it)
+                inequality_scale_[it.row()] = std::max(inequality_scale_[it.row()], std::abs(it.value()));
+        for (int i = 0; i < m_; ++i)
+            inequality_scale_[i] = inequality_scale_[i] == 0. ? 1. :
+                std::clamp(inequality_scale_[i], 1e-75, 1e75);
+        inequality_metric_ = inequality_scale_.cwiseProduct(inequality_scale_);
+    }
+
+    bool factorizePsiNewton_(const Vector& lambda_weights, double inv_delta) {
+        augmented_active_=false;
         // ---- assemble Ψ numerically (pattern fixed) ----
         SparseMatrix Psi(n_, n_);
         Psi = P_;
@@ -599,7 +780,7 @@ class piqp_solver {
             if (settings_.reg_eps != 0.0) Psi += settings_.reg_eps * I;
         }
 
-        // + (1/δ) AᵀA
+        // + (1/δ) AᵀM⁻¹A
         if (p_ > 0 && inv_delta > 0.0) {
             Psi += inv_delta * AtA_;
         }
@@ -617,6 +798,9 @@ class piqp_solver {
         }
 
         Psi.makeCompressed();
+        for (int j = 0; j < Psi.outerSize(); ++j)
+            for (SparseMatrix::InnerIterator it(Psi, j); it; ++it)
+                if (!std::isfinite(it.value())) return factorizeAugmented_();
 
         // ---- factorize with reused symbolic structure ----
         if (!psi_symbolic_done_) {
@@ -624,11 +808,96 @@ class piqp_solver {
             psi_symbolic_done_ = true;
         }
         chol_.factorize(Psi.selfadjointView<Eigen::Lower>());
+        return chol_.info() == Eigen::Success || factorizeAugmented_();
+    }
 
-        // ---- build RHS: rx + (1/δ)Aᵀ ry + Gᵀ (W (rz - rs./z)) ----
+    // Avoid squaring the constraint conditioning if forming/factoring the
+    // reduced normal matrix fails. The same regularized Newton equations are
+    // factored directly, without changing any proximal penalty or RHS.
+    bool factorizeAugmented_() {
+        // Preserve the positive regularized Hessian-block requirement. LU
+        // alone could otherwise accept a failed Cholesky step caused by
+        // negative curvature (for example an unconstrained concave QP).
+        SparseMatrix hessian=P_;
+        for (int i=0;i<n_;++i) hessian.coeffRef(i,i)+=rho_+settings_.reg_eps;
+        for (int j=0;j<hessian.outerSize();++j)
+            for (SparseMatrix::InnerIterator it(hessian,j);it;++it)
+                if (!std::isfinite(it.value())) return false;
+        Eigen::SimplicialLLT<SparseMatrix,Eigen::Lower> hessian_check;
+        hessian_check.compute(solvers::linear::equilibrate_symmetric(hessian).matrix);
+        if (hessian_check.info()!=Eigen::Success) return false;
+        std::vector<Eigen::Triplet<double>> entries;
+        entries.reserve(hessian.nonZeros()+2*(A_.nonZeros()+G_.nonZeros())+p_+m_);
+        for (int col=0;col<hessian.outerSize();++col)
+            for (SparseMatrix::InnerIterator it(hessian,col);it;++it)
+                entries.emplace_back(it.row(),it.col(),it.value());
+        auto add_constraints=[&](const SparseMatrix& block,int offset) {
+            for (int col=0;col<block.outerSize();++col)
+                for (SparseMatrix::InnerIterator it(block,col);it;++it) {
+                    entries.emplace_back(offset+it.row(),it.col(),it.value());
+                    entries.emplace_back(it.col(),offset+it.row(),it.value());
+                }
+        };
+        add_constraints(A_,n_);
+        add_constraints(G_,n_+p_);
+        for (int i=0;i<p_;++i) entries.emplace_back(n_+i,n_+i,-delta_*equality_metric_[i]);
+        for (int i=0;i<m_;++i)
+            entries.emplace_back(n_+p_+i,n_+p_+i,-(s_[i]/z_[i]+delta_*inequality_metric_[i]));
+        SparseMatrix next(n_+p_+m_,n_+p_+m_);
+        next.setFromTriplets(entries.begin(),entries.end());
+        next.makeCompressed();
+        for (int j=0;j<next.outerSize();++j)
+            for (SparseMatrix::InnerIterator it(next,j);it;++it)
+                if (!std::isfinite(it.value())) return false;
+        const bool same=augmented_symbolic_done_ && sameSparsity(augmented_matrix_,next);
+        augmented_matrix_=std::move(next);
+        auto balanced=solvers::linear::equilibrate_symmetric(augmented_matrix_);
+        if (!same) {
+            augmented_lu_.analyzePattern(balanced.matrix);
+            augmented_symbolic_done_=true;
+        }
+        augmented_lu_.factorize(balanced.matrix);
+        if (augmented_lu_.info()!=Eigen::Success) return false;
+        augmented_exponents_=std::move(balanced.exponents);
+        augmented_active_=true;
+        ++augmented_factorizations_;
+        return true;
+    }
+
+    Vector solveAugmented_(const Vector& rhs) {
+        auto solve=[&](const Vector& value) -> Vector {
+            return solvers::linear::solve_equilibrated(augmented_exponents_,value,
+                [&](const Vector& scaled) -> Vector { ++augmented_solves_; return augmented_lu_.solve(scaled); });
+        };
+        Vector point=solve(rhs);
+        const long double error=solvers::linear::refine_linear_solution(augmented_matrix_,rhs,point,solve,
+            8.*std::numeric_limits<double>::epsilon());
+        if (!(error<=1e-10L)) return Vector::Constant(rhs.size(),std::numeric_limits<double>::quiet_NaN());
+        max_augmented_backward_error_=std::max(max_augmented_backward_error_,static_cast<double>(error));
+        return point;
+    }
+
+    // Solve a new RHS using the current iteration's numeric factorization.
+    void solvePsiNewton_(const Vector& rx, const Vector& ry, const Vector& rz,
+                         const Vector& rs, const Vector& lambda_weights,
+                         double inv_delta, Vector& dx, Vector& dy, Vector& dz,
+                         Vector& ds) {
+        if (augmented_active_) {
+            Vector rhs(n_+p_+m_);
+            rhs.head(n_)=rx;
+            rhs.segment(n_,p_)=ry;
+            rhs.tail(m_)=rz-rs.cwiseQuotient(z_);
+            const Vector point=solveAugmented_(rhs);
+            dx=point.head(n_);
+            dy=point.segment(n_,p_);
+            dz=point.tail(m_);
+            ds=rs.cwiseQuotient(z_)-s_.cwiseQuotient(z_).cwiseProduct(dz);
+            return;
+        }
+        // ---- build RHS: rx + (1/δ)AᵀM⁻¹ ry + Gᵀ (W (rz - rs./z)) ----
         Vector rhs = rx;
         if (p_ > 0 && inv_delta > 0.0)
-            rhs.noalias() += inv_delta * (A_.transpose() * ry);
+            rhs.noalias() += inv_delta * (A_.transpose() * equality_inv_metric_.cwiseProduct(ry));
         if (m_ > 0) {
             Vector rbar = rz - rs.cwiseQuotient(z_);
             rhs.noalias() +=
@@ -640,7 +909,7 @@ class piqp_solver {
 
         // ---- recover dy, dz, ds ----
         if (p_ > 0)
-            dy = inv_delta * (A_ * dx - ry);
+            dy = inv_delta * equality_inv_metric_.cwiseProduct(A_ * dx - ry);
         else
             dy.resize(0);
 
@@ -778,6 +1047,10 @@ class piqp_solver {
             settings_.eps_abs + settings_.eps_rel * scale_gap;
 
         const bool ok =
+            r_eq.allFinite() && r_in.allFinite() && r_stat.allFinite() &&
+            std::isfinite(lhs_pri) && std::isfinite(rhs_pri) &&
+            std::isfinite(lhs_dual) && std::isfinite(rhs_dual) &&
+            std::isfinite(gap) && std::isfinite(rhs_gap) &&
             (lhs_pri <= rhs_pri) && (lhs_dual <= rhs_dual) && (gap <= rhs_gap);
 
         if (settings_.verbose) {
@@ -791,7 +1064,7 @@ class piqp_solver {
     Vector buildReducedWeights(const Vector& s, const Vector& z) const {
         if (m_ == 0) return Vector(0);
         Vector w = s.cwiseQuotient(z);               // s ./ z
-        return (w.array() + delta_).cwiseInverse();  // 1 ./ (s./z + δ)
+        return (w + delta_ * inequality_metric_).cwiseInverse();  // 1 ./ (s./z + δ M)
     }
 
     double fractionToBoundary(const Vector& s, const Vector& ds,

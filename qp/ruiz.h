@@ -77,6 +77,15 @@ inline Scalar row_inf_norm(const SpMat& M, int i) {
     return v;
 }
 
+// Compute all row norms in one CSC pass, including empty rows.
+inline Vec row_inf_norms(const SpMat& M) {
+    Vec norms = Vec::Zero(M.rows());
+    for (int j = 0; j < M.outerSize(); ++j)
+        for (SpMat::InnerIterator it(M, j); it; ++it)
+            norms[it.row()] = std::max(norms[it.row()], std::abs(it.value()));
+    return norms;
+}
+
 inline void ruiz_equilibrate_modified(const SpMat& P, const Vec& q,
                                       const SpMat& A, const Vec& l,
                                       const Vec& u, int max_iter, Scalar tol,
@@ -107,8 +116,9 @@ inline void ruiz_equilibrate_modified(const SpMat& P, const Vec& q,
             max_dev = std::max(max_dev, std::abs(1.0 - dj));
         }
 
+        const Vec row_norms = row_inf_norms(Abar);
         for (int i = 0; i < m; ++i) {
-            Scalar nAr = row_inf_norm(Abar, i);
+            Scalar nAr = row_norms[i];
             Scalar di = (nAr > 0) ? 1.0 / std::sqrt(nAr) : 1.0;
             delta_z[i] = di;
             max_dev = std::max(max_dev, std::abs(1.0 - di));

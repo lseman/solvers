@@ -85,9 +85,7 @@ class TestSolverComparison:
         assert err_scipy < 1e-12, f"scipy at n={n}: {err_scipy}"
 
     def test_tridiag_all_solvers(self):
-        """QDLDL and scipy handle tridiagonal; Simplicial LDLT has AMD ordering bug on structured sparse.
-        Only test QDLDL and scipy for large tridiag.
-        """
+        """All three solvers preserve structured systems under reordering."""
         A = tridiag(100)
         b = np.random.default_rng(42).standard_normal(100)
 
@@ -97,8 +95,13 @@ class TestSolverComparison:
         result = solve_qdldl(A, b)
         err_qdldl = residual(A, result["x"], b)
 
+        simplicial = LDLTSolver()
+        simplicial.compute_dense(A)
+        err_simplicial = residual(A, simplicial.solve(b), b)
+
         assert err_scipy < 1e-14
         assert err_qdldl < 1e-8
+        assert err_simplicial < 1e-8
 
     def test_indefinite_bk_only(self):
         """BK should handle indefinite matrices; QDLDL may produce garbage or succeed silently."""

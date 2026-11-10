@@ -1,0 +1,85 @@
+{
+  "environment": {
+    "python": "3.14.8",
+    "numpy": "2.5.2",
+    "highs": "1.15.1",
+    "machine": "x86_64",
+    "module": "/tmp/solvers-accuracy-build/ipm_solver.cpython-314-x86_64-linux-gnu.so"
+  },
+  "tolerance": 1e-09,
+  "gate": 1e-07,
+  "max_iter": 500,
+  "models": [
+    {
+      "name": "israel.mps",
+      "path": "/tmp/solvers-real-lp/israel.mps",
+      "source_url": null,
+      "sha256": "09ff7b847b40ac47e23ab8925846806d76e31b65b76b98a31437d08d74e339eb",
+      "rows": 174,
+      "columns": 142,
+      "nnz": 2269,
+      "converted_rows": 174,
+      "reference_objective": -896644.8218630459
+    }
+  ],
+  "records": [
+    {
+      "model": "israel.mps",
+      "backend": "SolverType.LDLT",
+      "status": "max_iter",
+      "iterations": 500,
+      "solve_ms": 290.33027100376785,
+      "objective": -893365.2418876557,
+      "relative_objective_error": 0.0036576091645371535,
+      "absolute_row_violation": 1.1650897831616547e-05,
+      "relative_row_violation": 5.521752526832486e-06,
+      "absolute_bound_violation": 0.0,
+      "relative_bound_violation": 0.0,
+      "passed": false
+    },
+    {
+      "model": "israel.mps",
+      "backend": "SolverType.SUPERNOODAL",
+      "status": "max_iter",
+      "iterations": 500,
+      "solve_ms": 268.3251339913113,
+      "objective": -893262.8190778355,
+      "relative_objective_error": 0.0037718380019696896,
+      "absolute_row_violation": 0.0,
+      "relative_row_violation": 0.0,
+      "absolute_bound_violation": 0.0,
+      "relative_bound_violation": 0.0,
+      "passed": false
+    },
+    {
+      "model": "israel.mps",
+      "backend": "SolverType.FRONTAL",
+      "status": "max_iter",
+      "iterations": 500,
+      "solve_ms": 986.9287289911881,
+      "objective": -893262.8190778355,
+      "relative_objective_error": 0.0037718380019696896,
+      "absolute_row_violation": 0.0,
+      "relative_row_violation": 0.0,
+      "absolute_bound_violation": 0.0,
+      "relative_bound_violation": 0.0,
+      "passed": false
+    },
+    {
+      "model": "israel.mps",
+      "backend": "SolverType.QD_LDLT",
+      "status": "max_iter",
+      "iterations": 500,
+      "solve_ms": 3773.747692001052,
+      "objective": -892521.2119289674,
+      "relative_objective_error": 0.004598928399075696,
+      "absolute_row_violation": 0.0006121395157130394,
+      "relative_row_violation": 0.0002914950074823997,
+      "absolute_bound_violation": 0.0,
+      "relative_bound_violation": 0.0,
+      "passed": false
+    }
+  ],
+  "passed": 0,
+  "total": 4
+}

@@ -165,6 +165,16 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
         m_useExternalOrdering = false;
     }
 
+    // Discard analysis and factors while retaining numerical/backend settings.
+    void clearFactorization() {
+        m_size = 0;
+        m_factors = SupernodalFactor{};
+        m_symbolic.reset();
+        m_symbolic_builder = nullptr;
+        m_ordering = Ordering<Index>{};
+        m_patternAnalyzed = false;
+    }
+
     void compute(const MatrixType& a) {
         analyzePattern(a);
         factorize(a);
@@ -204,7 +214,15 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
         if (static_cast< Index >(b.size()) != m_size) {
             throw std::invalid_argument("supernodal: rhs size mismatch");
         }
-        return solveImpl(b);
+        if (!std::all_of(b.begin(), b.end(), [](const Scalar& v) {
+                return std::isfinite(std::abs(v)); }))
+            throw std::invalid_argument("supernodal: rhs must be finite");
+        if (m_size == 0) return {};
+        auto result = solveImpl(b);
+        if (!std::all_of(result.begin(), result.end(), [](const Scalar& v) {
+                return std::isfinite(std::abs(v)); }))
+            throw std::runtime_error("supernodal: nonfinite solution");
+        return result;
     }
 
     /// Solve AX=B for column-major B with `nrhs` right-hand sides.
@@ -292,6 +310,14 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
             m_patternAnalyzed = false;
         }
     }
+
+    void setSupernodalFactorization(bool enabled) {
+        setBackendPolicy(enabled ? BackendPolicy::ForceSupernodal : BackendPolicy::ForceSimplicial);
+    }
+    bool supernodalFactorization() const {
+        return m_backendPolicy == BackendPolicy::ForceSupernodal;
+    }
+    Index numPerturbedPivots() const { return perturbedPivots(); }
 
     void setSupernodalThreshold(double threshold) {
         if (!(threshold >= 0.0))
@@ -490,13 +516,16 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
             // Factor the diagonal panel and compute the rectangular L panel.
             for (Int k = panel_begin; k < panel_end; ++k) {
                 double d = F(k, k);
+                min_abs_pivot = std::min(min_abs_pivot, std::abs(d));
                 double column_scale = std::abs(d);
                 for (Int i = k + 1; i < fsize; ++i)
                     column_scale = std::max(column_scale, std::abs(F(i, k)));
                 const double threshold =
                     std::max(regularization, relative_regularization * column_scale);
 
-                if (!std::isfinite(d) || std::abs(d) <= threshold) {
+                if (!std::isfinite(d) || (d == 0.0 && threshold == 0.0))
+                    throw std::domain_error("supernodal: zero or non-finite pivot");
+                if (std::abs(d) < threshold) {
                     if (strict_pivots) {
                         throw std::domain_error("supernodal: zero or non-finite pivot");
                     }
@@ -513,14 +542,8 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
                 }
                 D_local[static_cast< size_t >(k)] = d;
 
-                const double absd = std::abs(d);
-                if (min_abs_pivot == 0.0 || absd < min_abs_pivot) {
-                    min_abs_pivot = absd;
-                }
-
-                const double dinv = 1.0 / d;
                 for (Int i = k + 1; i < fsize; ++i) {
-                    F(i, k) *= dinv;
+                    F(i, k) /= d;
                 }
 
                 // Only update columns still inside the panel. The entire
@@ -571,7 +594,13 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
 
     // ===== Pattern analysis: compute ordering + supernodes ==================
 
-    static void validateMatrix(const MatrixType& a) {
+    void validateMatrix(const MatrixType& a) {
+        // Invalidate old factors before validation can throw.
+        m_factors.factorized = false;
+        if (a.n == 0 && a.Ap.empty() && a.Ai.empty() && a.Ax.empty()) return;
+        for (const auto& value : a.Ax)
+            if (!std::isfinite(std::abs(value)))
+                throw std::invalid_argument("supernodal: matrix entries must be finite");
         if (a.n < 0)
             throw std::invalid_argument("supernodal: matrix dimension must be nonnegative");
         if (a.Ap.size() != static_cast< size_t >(a.n) + 1)
@@ -597,11 +626,12 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
     }
 
     void analyzePattern(const MatrixType& a) {
+        clearFactorization();
         validateMatrix(a);
-        if (a.n <= 0) {
-            m_factors.info_val = SupernodalFactor::NotInitialized;
-            m_factors.factorized = false;
-            m_patternAnalyzed = false;
+        if (a.n == 0) {
+            m_patternAnalyzed = true;
+            m_factors.info_val = SupernodalFactor::Success;
+            m_factors.factorized = true;
             return;
         }
         m_size = static_cast< Index >(a.n);
@@ -634,7 +664,7 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
         if (!m_patternAnalyzed || m_size != static_cast< Index >(a.n)) {
             analyzePattern(a);
         }
-        if (!m_patternAnalyzed)
+        if (!m_patternAnalyzed || m_size == 0)
             return;
 
         m_factors.pivoted = false;
@@ -669,7 +699,12 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
                                                    : SupernodalFactor::NumericalIssue;
             m_factors.scalar_csc_materialized = true;
         } else {
-            factorizeSupernodal(a);
+            try {
+                factorizeSupernodal(a);
+            } catch (const std::domain_error&) {
+                if (m_strictPivots) throw;
+                m_factors.info_val = SupernodalFactor::NumericalIssue;
+            }
         }
         m_factors.factorized = (m_factors.info_val == SupernodalFactor::Success);
     }
@@ -803,7 +838,7 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
         m_factors.n = m_size;
         m_factors.D.assign(static_cast< size_t >(m_size), 0.0);
         m_factors.perturbed_pivots = 0;
-        m_factors.min_abs_pivot = 0.0;
+        m_factors.min_abs_pivot = std::numeric_limits<double>::infinity();
         m_factors.factorized = false;
         m_factors.info_val = SupernodalFactor::Success;
         m_factorPivotSigns.assign(static_cast< size_t >(m_size), int8_t{0});

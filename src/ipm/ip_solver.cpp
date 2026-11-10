@@ -13,13 +13,28 @@
 #include <omp.h>
 
 #include <algorithm>
+#include <array>
 #include <Eigen/Dense>
 #include <Eigen/Sparse>
 #include <limits>
+#include <optional>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include "ipm/ip_solver.h"
+#include "ipm/row_activity.h"
+#include "ipm/standard_form.h"
+#include "ipm/separable_columns.h"
+#include "ipm/singleton_solution.h"
+#include "ipm/primal_validation.h"
+#include "ipm/primal_refinement.h"
+#include "ipm/recession_certificate.h"
+#include "ipm/infeasibility_certificate.h"
+#include "ipm/parallel_rows.h"
+#include "ipm/complementarity_gap.h"
+#include "ipm/regularization_schedule.h"
+#include "ipm/homogeneous_scalars.h"
 
 /**
  * @brief Converts a dense vector to a sparse diagonal matrix.
@@ -49,118 +64,10 @@ void ip_solver::convert_to_standard_form(const Eigen::SparseMatrix< double >& A,
                                         const Eigen::VectorXd& sense,
                                         Eigen::SparseMatrix< double >& As, Eigen::VectorXd& bs,
                                         Eigen::VectorXd& cs) {
-    constexpr double infty = std::numeric_limits< double >::infinity();
-    const int n = A.rows();
-    const int m = A.cols();
-
-    // Fast input validation
-    if (b.size() != n || c.size() != m) {
-        throw std::invalid_argument("Size mismatch in inputs");
-    }
-
-    // Normalize >= rows by multiplying them by -1.  After normalization every
-    // inequality is <= and receives exactly one non-negative slack.
-    int num_slacks = 0;
-    std::vector< double > row_scale(static_cast< size_t >(n), 1.0);
-    for (int i = 0; i < n; ++i) {
-        if (sense[i] == 1.0) {
-            continue;
-        }
-        if (sense[i] == 0.0) {
-            ++num_slacks;
-            continue;
-        }
-        if (sense[i] == -1.0) {
-            row_scale[static_cast< size_t >(i)] = -1.0;
-            ++num_slacks;
-            continue;
-        }
-        throw std::invalid_argument("Constraint sense must be -1 (>=), 0 (<=), or 1 (=)");
-    }
-    int n_free = 0;
-
-    // Use char instead of bool for better performance
-    std::vector< char > is_free(m);
-
-    // First pass: just count free variables and mark free vars
-    // This is faster than categorizing everything up front
-    for (int i = 0; i < m; ++i) {
-        if (lb[i] == -infty && ub[i] == infty) {
-            is_free[i] = 1;
-            ++n_free;
-        }
-    }
-
-    // Preallocate output vectors
-    const int total_vars = m + n_free + num_slacks;
-    cs.resize(total_vars);
-    cs.head(m) = c;                    // Copy original costs
-    cs.tail(total_vars - m).setZero(); // Zero out the rest
-
-    // Direct assignment is faster than copying
-    bs = b;
-    for (int i = 0; i < n; ++i) {
-        bs[i] *= row_scale[static_cast< size_t >(i)];
-    }
-
-    // Reserve exact space for triplets based on matrix structure
-    const int estimated_nnz = A.nonZeros() + n_free * (A.nonZeros() / m) + num_slacks;
-    std::vector< Eigen::Triplet< double > > triplets;
-    triplets.reserve(estimated_nnz);
-
-    // Process variables and construct matrix in a single pass
-    int free_counter = 0;
-    for (int j = 0; j < m; ++j) {
-        const double lj = lb[j];
-        const double uj = ub[j];
-
-        // Process column j of the sparse matrix
-        for (Eigen::SparseMatrix< double >::InnerIterator it(A, j); it; ++it) {
-            const int row = it.row();
-            const double val = it.value() * row_scale[static_cast< size_t >(row)];
-
-            if (is_free[j]) {
-                // Free variable: split into positive and negative parts
-                triplets.emplace_back(row, j, val);
-                triplets.emplace_back(row, m + free_counter, -val);
-                cs[m + free_counter] = -c[j];
-            } else if (lj == -infty && uj == infty) {
-                // Already handled above
-                continue;
-            } else if (std::isfinite(lj) && std::isfinite(uj)) {
-                // Bounded variable
-                triplets.emplace_back(row, j, val);
-                bs[row] -= val * lj;
-            } else if (lj == -infty && std::isfinite(uj)) {
-                // Upper bounded
-                triplets.emplace_back(row, j, -val);
-                bs[row] += val * uj;
-                cs[j] = -c[j];
-            } else if (std::isfinite(lj) && uj == infty) {
-                // Lower bounded
-                triplets.emplace_back(row, j, val);
-                bs[row] -= val * lj;
-            } else {
-                throw std::runtime_error("unexpected bounds");
-            }
-        }
-        if (is_free[j])
-            ++free_counter;
-    }
-
-    // Add slack variables efficiently
-    int slack_counter = 0;
-    for (int i = 0; i < n; ++i) {
-        if (sense(i) != 1.0) {
-            triplets.emplace_back(i, m + n_free + slack_counter++, 1.0);
-        }
-    }
-
-    // Construct final sparse matrix efficiently
-    As.resize(n, total_vars);
-    As.reserve(estimated_nnz); // Reserve space before setting triplets
-    As.setFromTriplets(triplets.begin(), triplets.end());
-    As.makeCompressed();
+    auto form = ipm_presolve::make_standard_form(A, b, c, lb, ub, sense, false);
+    As = std::move(form.A);
+    bs = std::move(form.b);
+    cs = std::move(form.c);
 }
 
 /**
@@ -198,7 +105,7 @@ void ip_solver::update_residuals(Residuals& res, const Eigen::VectorXd& x,
     // Parallelize the loop for updating ru
     for (int i = 0; i < ubi_size; ++i) {
         const int idx = ubi_data[i];
-        ru_data[idx] += tau * ubv_data[i] - x_data[idx];
+        ru_data[i] += tau * ubv_data[i] - x_data[idx];
     }
 
     // Calculate dual residual (rd)
@@ -215,11 +122,7 @@ void ip_solver::update_residuals(Residuals& res, const Eigen::VectorXd& x,
     }
 
     // Calculate gap residual (rg) using dot products
-    const double cx = c.dot(x);
-    const double blambda = b.dot(lambda);
-    const double wubv = ubv.dot(w);
-
-    res.rg = kappa + cx - blambda + wubv;
+    res.rg = ipm::homogeneous_gap(c,x,b,lambda,ubv,w,kappa);
     res.rgn = std::abs(res.rg);
 }
 
@@ -238,7 +141,6 @@ void ip_solver::solve_augmented_system(Eigen::VectorXd& dx, Eigen::VectorXd& dy,
 
     // Solve augmented system
     Eigen::VectorXd d = ls.solve(xi);
-
     // Recover dx, dy in original order
     dx = d.head(xi_d.size()); // Gets the first n elements
     dy = d.tail(xi_p.size()); // Gets the last m elements
@@ -319,14 +221,8 @@ void ip_solver::solve_newton_system(
     // Solve the augmented system with modified RHS
     solve_augsys(Delta_x, Delta_lambda, Delta_w, ls, theta_vw, ubi, xi_p, xi_d_mod, xi_u_mod);
 
-    // Compute Delta_tau using dot products (very cheap)
-    const double c_dot_Delta_x = c.dot(Delta_x);
-    const double b_dot_Delta_lambda = b.dot(Delta_lambda);
-    const double ubv_dot_Delta_w = ubv.dot(Delta_w);
-
-    Delta_tau =
-        (xi_g + xi_tau_kappa * inv_tau + c_dot_Delta_x - b_dot_Delta_lambda + ubv_dot_Delta_w) /
-        delta_0;
+    Delta_tau = ipm::homogeneous_tau_direction(c,Delta_x,b,Delta_lambda,ubv,Delta_w,
+                                              xi_g,xi_tau_kappa,inv_tau,delta_0);
 
     Delta_kappa = (xi_tau_kappa - iter_kappa * Delta_tau) * inv_tau;
 
@@ -399,8 +295,8 @@ double ip_solver::max_alpha(const Eigen::VectorXd& x, const Eigen::VectorXd& dx,
                            const Eigen::VectorXd& s, const Eigen::VectorXd& ds,
                            const Eigen::VectorXd& w, const Eigen::VectorXd& dw, double tau,
                            double dtau, double kappa, double dkappa) {
-    // Initialize alpha with first scalar check
-    double alpha = (dtau < 0) ? (-tau / dtau) : 1.0;
+    // Limit to a full Newton step as well as the first positivity boundary.
+    double alpha = (dtau < 0) ? std::min(1.0, -tau / dtau) : 1.0;
 
     // Check kappa condition and update alpha if needed
     if (dkappa < 0) {
@@ -454,6 +350,17 @@ void ip_solver::solve(const Eigen::SparseMatrix< double >& A, const Eigen::Vecto
 }
 
 void ip_solver::run_optimization(const OptimizationData& data, const double tol) {
+    status_ = "not_solved";
+    iterations_ = 0;
+    ls.resetStatistics();
+    objVal = std::numeric_limits<double>::quiet_NaN();
+    primal_vals.clear();
+    dual_vals.clear();
+    unbounded_ray_.clear();
+    infeasibility_certificate_.clear();
+    if(max_iter < 0 || !std::isfinite(tol) || tol <= 0.)
+        throw std::invalid_argument("ipm: max_iter must be nonnegative and tolerance finite and positive");
+
     const Eigen::SparseMatrix< double >& As = data.As;
     const Eigen::VectorXd& bs = data.bs;
     const Eigen::VectorXd& cs = data.cs;
@@ -461,16 +368,118 @@ void ip_solver::run_optimization(const OptimizationData& data, const double tol)
     const Eigen::VectorXd& hi = data.hi;
     const Eigen::VectorXd& sense = data.sense;
 
-    const int nv_orig = cs.size();
+    if(As.rows()!=bs.size() || As.cols()!=cs.size() || lo.size()!=cs.size() ||
+       hi.size()!=cs.size() || sense.size()!=As.rows())
+        throw std::invalid_argument("ipm: inconsistent problem dimensions");
+    if(!bs.allFinite() || !cs.allFinite() || !sense.allFinite())
+        throw std::invalid_argument("ipm: objective, RHS and senses must be finite");
+    for(int i=0;i<sense.size();++i)
+        if(sense[i]!=-1. && sense[i]!=0. && sense[i]!=1.)
+            throw std::invalid_argument("ipm: numeric senses must be -1, 0, or 1");
+    for(int j=0;j<lo.size();++j)
+        if(std::isnan(lo[j]) || std::isnan(hi[j]) || lo[j]>hi[j] ||
+           lo[j]==infty || hi[j]==-infty)
+            throw std::invalid_argument("ipm: invalid variable bounds");
+    std::vector<unsigned char> column_used(As.cols(), 0);
+    for(int j=0;j<As.outerSize();++j)
+        for(Eigen::SparseMatrix<double>::InnerIterator it(As,j);it;++it) {
+            if(!std::isfinite(it.value())) throw std::invalid_argument("ipm: matrix entries must be finite");
+            if(it.value()!=0.) column_used[j]=1;
+        }
 
-    // Convert to standard form
-    Eigen::SparseMatrix< double > A;
-    Eigen::VectorXd b, c;
-    convert_to_standard_form(As, bs, cs, lo, hi, sense, A, b, c);
+    const auto contradiction=ipm_presolve::row_bound_contradiction(As,bs,lo,hi,sense);
+    Eigen::VectorXd parallel_certificate;
+    if (contradiction.row<0) parallel_certificate=ipm_presolve::parallel_row_certificate(As,bs,sense);
+    if(contradiction.row>=0 || (parallel_certificate.size()!=0 &&
+       ipm_presolve::verify_box_certificate(As,bs,lo,hi,sense,parallel_certificate))) {
+        status_="primal_infeasible";
+        infeasibility_certificate_.assign(bs.size(),0.);
+        if (contradiction.row>=0)
+            infeasibility_certificate_[contradiction.row]=contradiction.multiplier;
+        else
+            infeasibility_certificate_.assign(parallel_certificate.data(),
+                                              parallel_certificate.data()+parallel_certificate.size());
+        dual_vals.assign(bs.size(),0.);
+        primal_vals.resize(cs.size());
+        ipm_presolve::detail::ExactProductSum objective;
+        for(int j=0;j<cs.size();++j) {
+            primal_vals[j]=std::max(lo[j],std::min(0.,hi[j]));
+            objective.add_product(cs[j], primal_vals[j]);
+        }
+        objVal=objective.rounded();
+        return;
+    }
+
+    // An isolated cost-bearing variable proves dual infeasibility directly,
+    // even when its nonzero cost is far below the iteration tolerance.
+    bool all_determined = true;
+    for (int j = 0; j < As.cols(); ++j) {
+        if (column_used[j]) {
+            if (lo[j] != hi[j]) all_determined = false;
+            continue;
+        }
+        const auto decision = ipm_presolve::separable_column(cs[j], lo[j], hi[j]);
+        if (decision.recession == 0.) continue;
+        status_ = "dual_infeasible";
+        unbounded_ray_.assign(cs.size(), 0.);
+        unbounded_ray_[j] = decision.recession;
+        dual_vals.assign(bs.size(), 0.);
+        primal_vals.resize(cs.size());
+        ipm_presolve::detail::ExactProductSum objective;
+        for (int k = 0; k < cs.size(); ++k) {
+            primal_vals[k] = std::max(lo[k], std::min(0., hi[k]));
+            objective.add_product(cs[k], primal_vals[k]);
+        }
+        objVal = objective.rounded();
+        return;
+    }
+
+    // If every used column is fixed, all remaining variables are separable.
+    // Row presolve has proved feasibility of the determined row activities.
+    if (all_determined) {
+        primal_vals.resize(cs.size());
+        dual_vals.assign(bs.size(), 0.);
+        ipm_presolve::detail::ExactProductSum objective;
+        for (int j = 0; j < cs.size(); ++j) {
+            primal_vals[j] = column_used[j] ? lo[j] :
+                            ipm_presolve::separable_column(cs[j], lo[j], hi[j]).value;
+            objective.add_product(cs[j], primal_vals[j]);
+        }
+        objVal = objective.rounded();
+        status_ = std::isfinite(objVal) ? "solved" : "numerical_error";
+        return;
+    }
+    if (const auto singleton = ipm_presolve::exact_singleton_solution(
+            As, bs, cs, lo, hi, sense, column_used, tol)) {
+        primal_vals.assign(singleton->point.data(), singleton->point.data() + singleton->point.size());
+        dual_vals.assign(singleton->dual.data(), singleton->dual.data() + singleton->dual.size());
+        ipm_presolve::detail::ExactProductSum objective;
+        for (int j = 0; j < cs.size(); ++j) objective.add_product(cs[j], singleton->point[j]);
+        objVal = objective.rounded();
+        status_ = std::isfinite(objVal) ? "solved" : "numerical_error";
+        return;
+    }
+    status_ = "max_iter";
+
+    auto form = ipm_presolve::make_standard_form(As, bs, cs, lo, hi, sense);
+    auto& A = form.A;
+    auto& b = form.b;
+    auto& c = form.c;
+    const auto& row_divisor = form.row_divisor;
+
+    // A positive objective rescaling preserves the minimizer. Normalize even
+    // tiny costs so absolute stopping tolerances cannot erase their ordering.
+    double cost_divisor = c.size() ? c.lpNorm<Eigen::Infinity>() : 0.;
+    if (cost_divisor == 0.) cost_divisor = 1.;
+    for (int j = 0; j < c.size(); ++j)
+        if (c[j] != 0. && c[j] / cost_divisor == 0.) {
+            cost_divisor = 1.;
+            break;
+        }
+    c /= cost_divisor;
 
     const int n = A.cols();
     const int m = A.rows();
-    const int max_iter = 500;
 
     // Initialize primal/dual variables
     Eigen::VectorXd x = Eigen::VectorXd::Ones(n);
@@ -479,27 +488,8 @@ void ip_solver::run_optimization(const OptimizationData& data, const double tol)
     warm_start = false;
     n_slacks_old = n_slacks;
 
-    // A variable with finite bounds is represented as y = x - lo, hence its
-    // standard-form upper bound is hi - lo.  One-sided upper-bounded variables
-    // are represented as y = hi - x and have no upper bound of their own.
-    const double infty = std::numeric_limits< double >::infinity();
-    std::vector< int > indices;
-    std::vector< double > ubv_std;
-    indices.reserve(hi.size());
-    ubv_std.reserve(hi.size());
-    for (int i = 0; i < hi.size(); ++i) {
-        if (std::isnan(lo[i]) || std::isnan(hi[i]) || lo[i] > hi[i]) {
-            throw std::invalid_argument("Invalid variable bounds");
-        }
-        if (std::isfinite(lo[i]) && std::isfinite(hi[i])) {
-            indices.push_back(i);
-            ubv_std.push_back(hi[i] - lo[i]);
-        }
-    }
-    Eigen::VectorXi ubi =
-        Eigen::Map< Eigen::VectorXi >(indices.data(), static_cast< int >(indices.size()));
-    Eigen::VectorXd ubv =
-        Eigen::Map< Eigen::VectorXd >(ubv_std.data(), static_cast< int >(ubv_std.size()));
+    const auto& ubi = form.upper_indices;
+    const auto& ubv = form.upper_values;
 
     // Initialize additional vectors
     Eigen::VectorXd v = Eigen::VectorXd::Ones(ubv.size());
@@ -525,7 +515,8 @@ void ip_solver::run_optimization(const OptimizationData& data, const double tol)
     Eigen::VectorXd delta_z = Eigen::VectorXd::Zero(nu);
     Residuals res;
 
-    const double r_min = std::sqrt(std::numeric_limits< double >::epsilon());
+    ipm::RegularizationSchedule regularization;
+    double r_min = regularization.floor();
     int ncor = 0;
     double _p, _d, _g, mu;
     double alpha, alpha_c, alpha_;
@@ -554,8 +545,89 @@ void ip_solver::run_optimization(const OptimizationData& data, const double tol)
     // Adaptive tolerance parameters
     double adaptive_tol = 1e-9;
 
+    auto certify_infeasible = [&]() {
+        if(!lambda.allFinite() || lambda.size()<form.original_rows.size()) return false;
+        Eigen::VectorXd candidate = Eigen::VectorXd::Zero(bs.size());
+        // The positive global objective scale cancels in a normalized ray.
+        long double candidate_norm = 0.;
+        for (int i = 0; i < form.original_rows.size(); ++i)
+            candidate_norm = std::max(candidate_norm,
+                std::abs(static_cast<long double>(lambda[i]) / row_divisor[i]));
+        if (candidate_norm == 0. || !std::isfinite(candidate_norm)) return false;
+        for (int i = 0; i < form.original_rows.size(); ++i)
+            candidate[form.original_rows[i]] = static_cast<double>((static_cast<long double>(lambda[i]) /
+                                               row_divisor[i]) / candidate_norm);
+        for(int i=0;i<candidate.size();++i) {
+            if(sense[i]==-1.) candidate[i]=std::max(candidate[i],0.);
+            if(sense[i]==0.) candidate[i]=std::min(candidate[i],0.);
+        }
+        const double norm=candidate.size()?candidate.lpNorm<Eigen::Infinity>():0.;
+        if(norm==0.) return false;
+        candidate/=norm;
+        candidate=ipm_presolve::recover_box_certificate(As,bs,lo,hi,sense,candidate);
+        if(candidate.size()==0) return false;
+        infeasibility_certificate_.assign(candidate.data(),candidate.data()+candidate.size());
+        status_="primal_infeasible";
+        return true;
+    };
+
+    auto certify_recession = [&]() {
+        Eigen::Matrix<long double, Eigen::Dynamic, 1> wide =
+            Eigen::Matrix<long double, Eigen::Dynamic, 1>::Zero(cs.size());
+        for (int j = 0; j < cs.size(); ++j) {
+            if (form.positive[j] < 0 || (std::isfinite(lo[j]) && std::isfinite(hi[j]))) continue;
+            const int column = form.positive[j];
+            wide[j] = static_cast<long double>(x[column]) * form.column_scale[column];
+            if (form.negative[j] >= 0)
+                wide[j] -= static_cast<long double>(x[form.negative[j]]) * form.column_scale[form.negative[j]];
+            else if (!std::isfinite(lo[j])) wide[j] = -wide[j];
+        }
+        if (!wide.allFinite()) return false;
+        const long double norm = wide.size() ? wide.lpNorm<Eigen::Infinity>() : 0.;
+        if (norm == 0.) return false;
+        Eigen::VectorXd candidate = (wide / norm).cast<double>();
+        candidate = ipm_presolve::recover_recession_certificate(As, cs, lo, hi, sense, candidate);
+        if (candidate.size() == 0) return false;
+        unbounded_ray_.assign(candidate.data(), candidate.data() + candidate.size());
+        status_ = "dual_infeasible";
+        return true;
+    };
+
+    auto finite_direction = [](const Eigen::VectorXd& dx, const Eigen::VectorXd& dy,
+                               const Eigen::VectorXd& dw, const Eigen::VectorXd& ds,
+                               const Eigen::VectorXd& dv, double dt, double dk) {
+        return dx.allFinite() && dy.allFinite() && dw.allFinite() && ds.allFinite() &&
+               dv.allFinite() && std::isfinite(dt) && std::isfinite(dk);
+    };
+    auto positive_finite = [](const Eigen::VectorXd& values) {
+        return values.allFinite() && (values.array() > 0.).all();
+    };
+
+    auto recover_primal = [&]() {
+        Eigen::VectorXd original_x(As.cols());
+        for (int j = 0; j < lo.size(); ++j) {
+            const int column = form.positive[j];
+            if (column < 0) {
+                original_x[j] = form.anchor[j];
+                continue;
+            }
+            const long double scaled_x = static_cast<long double>(x[column]) * form.column_scale[column];
+            if (form.negative[j] >= 0)
+                original_x[j] = static_cast<double>((scaled_x -
+                    static_cast<long double>(x[form.negative[j]]) * form.column_scale[form.negative[j]]) / tau);
+            else if (std::isfinite(lo[j]))
+                original_x[j] = static_cast<double>(lo[j] + scaled_x / tau);
+            else
+                original_x[j] = static_cast<double>(hi[j] - scaled_x / tau);
+        }
+        return original_x;
+    };
+    std::optional<Eigen::SparseMatrix<double, Eigen::RowMajor>> original_rows;
+    std::optional<Eigen::VectorXd> refined_primal;
+
     // Main optimization loop
     for (int k = 0; k < max_iter; ++k) {
+        iterations_ = k;
         ncor = 0;
         beta = 0.1;
 
@@ -573,7 +645,9 @@ void ip_solver::run_optimization(const OptimizationData& data, const double tol)
 
         // Update residuals and compute centrality measure
         update_residuals(res, x, lambda, s, v, w, A, b, c, ubv, ubi, tau, kappa);
-        mu = (tau * kappa + x.dot(s)) / (n + nu + 1.0);
+        // Every complementarity pair contributes to the centrality mean,
+        // including the slack/multiplier pairs for finite upper bounds.
+        mu = (tau * kappa + x.dot(s) + v.dot(w)) / (n + nu + 1.0);
 
         // Compute norms for convergence criteria (using Eigen’s vectorized norm
         // computations)
@@ -581,10 +655,14 @@ void ip_solver::run_optimization(const OptimizationData& data, const double tol)
         const double ru_norm = res.ru.lpNorm< Eigen::Infinity >();
         const double rd_norm = res.rd.lpNorm< Eigen::Infinity >();
         // Combined residual computations
-        bl_dot_lambda = b.dot(lambda) - ubv.dot(w);
+        bl_dot_lambda = ipm::homogeneous_dual_objective(b,lambda,ubv,w);
         _p = std::max(rp_norm / (tau * (1.0 + b_norm)), ru_norm / (tau * (1.0 + ubv_norm)));
         _d = rd_norm / (tau * (1.0 + c_norm));
-        _g = std::abs(c.dot(x) - bl_dot_lambda) / (tau + std::abs(bl_dot_lambda));
+        _g = std::abs(ipm::homogeneous_gap(c,x,b,lambda,ubv,w)) /
+             (tau + std::abs(bl_dot_lambda));
+        // The signed objective gap can hide complementarity behind cancelling
+        // primal/dual residual terms. Require the nonnegative gap as well.
+        _g = std::max(_g, ipm::relative_complementarity_gap(x, s, v, w, tau, bl_dot_lambda));
 
         // Save interior solution if conditions are met
         // if (!saved_interior_solution_bool &&
@@ -593,9 +671,36 @@ void ip_solver::run_optimization(const OptimizationData& data, const double tol)
         //     saved_interior_solution_bool = true;
         //     warm_start = true;
         // }
-        if (_d <= adaptive_tol && _g <= tol)
+        if (!std::isfinite(_p) || !std::isfinite(_d) || !std::isfinite(_g) || !std::isfinite(mu)) {
+            status_ = "numerical_error";
             break;
+        }
+        bool recovery_failed = false;
+        if (_p <= tol && _d <= std::min(adaptive_tol, tol) && _g <= tol) {
+            if (!original_rows) original_rows.emplace(As);
+            const Eigen::VectorXd candidate = recover_primal();
+            if (ipm_presolve::original_primal_feasible(*original_rows, bs, lo, hi, sense,
+                                                       candidate, tol)) {
+                status_ = "solved";
+                break;
+            }
+            refined_primal = ipm_presolve::refine_primal(*original_rows, bs, cs, lo, hi,
+                                                        sense, candidate, tol);
+            if (refined_primal) {
+                status_ = "solved";
+                break;
+            }
+            recovery_failed = true;
+        }
         // adaptive_tol = std::max(min_tol, adaptive_tol * scale_factor);
+
+        if(k>0 && k%5==0 && (certify_infeasible() || certify_recession())) break;
+
+        // Preserve stabilizing regularization while the residuals improve.
+        // A fixed floor can otherwise dominate late Newton equations forever.
+        const std::array< double, 4 > merit{_p, _d, _g, recovery_failed ? 1. : 0.};
+        const std::array< double, 4 > required{tol, std::min(adaptive_tol, tol), tol, 0.};
+        r_min = regularization.observe(merit, required);
 
         // Compute scaling factors
         theta_vw = w.cwiseQuotient(v);
@@ -604,138 +709,202 @@ void ip_solver::run_optimization(const OptimizationData& data, const double tol)
             theta_xs[ubi[i]] += theta_vw[i];
         }
 
-        // Update regularization dynamically (reuse regP/regD to avoid extra
-        // allocation)
-        for (int attempt = 0; attempt < 3; ++attempt) {
+        if (!positive_finite(theta_xs) || !positive_finite(theta_vw)) {
+            status_ = "numerical_error";
+            break;
+        }
+
+        // A failed affine or corrector solve must restart the complete
+        // direction with one consistent regularized matrix and interior point.
+        auto compute_direction = [&]() -> bool {
+            ncor = 0;
+            // Solve the augmented system
+            solve_augsys(delta_x, delta_y, delta_z, ls, theta_vw, ubi, b, c, ubv);
+            delta_0 = ipm::homogeneous_schur_energy(x,s,regP,regD,delta_x,delta_y,
+                                                   theta_vw,ubi,ubv,regG,kappa,tau);
+
+            if (!delta_x.allFinite() || !delta_y.allFinite() || !delta_z.allFinite() ||
+                !std::isfinite(delta_0) || delta_0 == 0.) {
+                return false;
+            }
+
+            // First Newton solve
+            solve_newton_system(Delta_x, Delta_lambda, Delta_w, Delta_s, Delta_v, Delta_tau,
+                                Delta_kappa, ls, theta_vw, b, c, ubi, ubv, delta_x, delta_y, delta_z,
+                                delta_0, x, lambda, w, s, v, tau, kappa, res.rp, res.ru, res.rd, res.rg,
+                                -x.cwiseProduct(s), -v.cwiseProduct(w), -tau * kappa);
+
+            if (!finite_direction(Delta_x, Delta_lambda, Delta_w, Delta_s, Delta_v,
+                                  Delta_tau, Delta_kappa)) {
+                return false;
+            }
+
+            alpha = max_alpha(x, Delta_x, v, Delta_v, s, Delta_s, w, Delta_w, tau, Delta_tau, kappa,
+                              Delta_kappa);
+            oneMinusAlpha = 1.0 - alpha;
+            gamma = std::max(oneMinusAlpha * oneMinusAlpha * std::min(beta, oneMinusAlpha), 0.1);
+            damping = 1.0 - gamma;
+
+            // Second (damped) Newton solve
+            solve_newton_system(
+                Delta_x, Delta_lambda, Delta_w, Delta_s, Delta_v, Delta_tau, Delta_kappa, ls, theta_vw,
+                b, c, ubi, ubv, delta_x, delta_y, delta_z, delta_0, x, lambda, w, s, v, tau, kappa,
+                damping * res.rp, damping * res.ru, damping * res.rd, damping * res.rg,
+                (-x.cwiseProduct(s)).array() + (gamma * mu) - Delta_x.cwiseProduct(Delta_s).array(),
+                (-v.cwiseProduct(w)).array() + (gamma * mu) - Delta_v.cwiseProduct(Delta_w).array(),
+                (-tau * kappa) + (gamma * mu) - Delta_tau * Delta_kappa);
+
+            if (!finite_direction(Delta_x, Delta_lambda, Delta_w, Delta_s, Delta_v,
+                                  Delta_tau, Delta_kappa)) {
+                return false;
+            }
+
+            alpha = max_alpha(x, Delta_x, v, Delta_v, s, Delta_s, w, Delta_w, tau, Delta_tau, kappa,
+                              Delta_kappa);
+
+            // High-order correction steps
+            while (ncor <= 2 && alpha < 0.9995) {
+                ncor++;
+                alpha_ = std::min(1.0, 2.0 * alpha);
+                mu_l = beta * mu * gamma;
+                mu_u = gamma * mu / beta;
+
+                xs = x + alpha_ * Delta_x;
+                xs.array() *= (s + alpha_ * Delta_s).array();
+                vw = v + alpha_ * Delta_v;
+                vw.array() *= (w + alpha_ * Delta_w).array();
+
+                t_xs =
+                    (xs.array() < mu_l)
+                        .select(mu_l - xs.array(), (xs.array() > mu_u).select(mu_u - xs.array(), 0.0));
+                t_vw =
+                    (vw.array() < mu_l)
+                        .select(mu_l - vw.array(), (vw.array() > mu_u).select(mu_u - vw.array(), 0.0));
+
+                taukappa = (tau + alpha_ * Delta_tau) * (kappa + alpha_ * Delta_kappa);
+                t0 = std::clamp(taukappa, mu_l, mu_u) - taukappa;
+                const double sum_correction = (t_xs.sum() + t_vw.sum() + t0) / (nv + nu + 1);
+                t_xs.array() -= sum_correction;
+                t_vw.array() -= sum_correction;
+                t0 -= sum_correction;
+
+                // Solve for a correction with zero linear residuals. The clipped
+                // product minus the trial product is the desired change, so its
+                // sign matches the complementarity right-hand side.
+                // solve_newton_system overwrites its outputs; add this correction
+                // to the existing direction before comparing candidate steps.
+                solve_newton_system(Delta_x_c, Delta_lambda_c, Delta_w_c, Delta_s_c, Delta_v_c,
+                                    Delta_tau_c, Delta_kappa_c, ls, theta_vw, b, c, ubi, ubv, delta_x,
+                                    delta_y, delta_z, delta_0, x, lambda, w, s, v, tau, kappa, zero_rp,
+                                    zero_ru, zero_rd, 0, t_xs, t_vw, t0);
+                Delta_x_c += Delta_x;
+                Delta_lambda_c += Delta_lambda;
+                Delta_w_c += Delta_w;
+                Delta_s_c += Delta_s;
+                Delta_v_c += Delta_v;
+                Delta_tau_c += Delta_tau;
+                Delta_kappa_c += Delta_kappa;
+
+                // Corrections are optional: keep the valid predictor/corrector
+                // direction if a higher-order solve breaks down.
+                if (!finite_direction(Delta_x_c, Delta_lambda_c, Delta_w_c, Delta_s_c, Delta_v_c,
+                                      Delta_tau_c, Delta_kappa_c))
+                    break;
+
+                alpha_c = max_alpha(x, Delta_x_c, v, Delta_v_c, s, Delta_s_c, w, Delta_w_c, tau,
+                                    Delta_tau_c, kappa, Delta_kappa_c);
+                if (alpha_c > alpha) {
+                    Delta_x = Delta_x_c;
+                    Delta_lambda = Delta_lambda_c;
+                    Delta_w = Delta_w_c;
+                    Delta_s = Delta_s_c;
+                    Delta_v = Delta_v_c;
+                    Delta_tau = Delta_tau_c;
+                    Delta_kappa = Delta_kappa_c;
+                    alpha = alpha_c;
+                }
+                if (alpha_c < 1.1 * alpha_)
+                    break;
+            }
+            return std::isfinite(alpha) && alpha > 0. && alpha <= 1.;
+        };
+        bool direction_ready = false;
+        for (int attempt = 0; attempt < 8; ++attempt) {
             regP = (regP / 10.0).cwiseMax(r_min);
             regD = (regD / 10.0).cwiseMax(r_min);
             regG = std::max(r_min, regG / 10.0);
-            if (update_linear_solver(ls, theta_xs, regP, regD) == 0)
+            if (!regP.allFinite() || !regD.allFinite() || !std::isfinite(regG)) break;
+            if (update_linear_solver(ls, theta_xs, regP, regD) == 0 && compute_direction()) {
+                direction_ready = true;
                 break;
+            }
             regP *= 100.0;
             regD *= 100.0;
             regG *= 100.0;
         }
-
-        // Solve the augmented system
-        solve_augsys(delta_x, delta_y, delta_z, ls, theta_vw, ubi, b, c, ubv);
-        delta_0 = regG + kappa / tau - delta_x.dot(c) + delta_y.dot(b) - delta_z.dot(ubv);
-
-        // First Newton solve
-        solve_newton_system(Delta_x, Delta_lambda, Delta_w, Delta_s, Delta_v, Delta_tau,
-                            Delta_kappa, ls, theta_vw, b, c, ubi, ubv, delta_x, delta_y, delta_z,
-                            delta_0, x, lambda, w, s, v, tau, kappa, res.rp, res.ru, res.rd, res.rg,
-                            -x.cwiseProduct(s), -v.cwiseProduct(w), -tau * kappa);
-
-        alpha = max_alpha(x, Delta_x, v, Delta_v, s, Delta_s, w, Delta_w, tau, Delta_tau, kappa,
-                          Delta_kappa);
-        oneMinusAlpha = 1.0 - alpha;
-        gamma = std::max(oneMinusAlpha * oneMinusAlpha * std::min(beta, oneMinusAlpha), 0.1);
-        damping = 1.0 - gamma;
-
-        // Second (damped) Newton solve
-        solve_newton_system(
-            Delta_x, Delta_lambda, Delta_w, Delta_s, Delta_v, Delta_tau, Delta_kappa, ls, theta_vw,
-            b, c, ubi, ubv, delta_x, delta_y, delta_z, delta_0, x, lambda, w, s, v, tau, kappa,
-            damping * res.rp, damping * res.ru, damping * res.rd, damping * res.rg,
-            (-x.cwiseProduct(s)).array() + (gamma * mu) - Delta_x.cwiseProduct(Delta_s).array(),
-            (-v.cwiseProduct(w)).array() + (gamma * mu) - Delta_v.cwiseProduct(Delta_w).array(),
-            (-tau * kappa) + (gamma * mu) - Delta_tau * Delta_kappa);
-
-        alpha = max_alpha(x, Delta_x, v, Delta_v, s, Delta_s, w, Delta_w, tau, Delta_tau, kappa,
-                          Delta_kappa);
-
-        // High-order correction steps
-        while (ncor <= 2 && alpha < 0.9995) {
-            ncor++;
-            alpha_ = std::min(1.0, 2.0 * alpha);
-            mu_l = beta * mu * gamma;
-            mu_u = gamma * mu / beta;
-
-            xs = x + alpha_ * Delta_x;
-            xs.array() *= (s + alpha_ * Delta_s).array();
-            vw = v + alpha_ * Delta_v;
-            vw.array() *= (w + alpha_ * Delta_w).array();
-
-            t_xs =
-                (xs.array() < mu_l)
-                    .select(mu_l - xs.array(), (xs.array() > mu_u).select(mu_u - xs.array(), 0.0));
-            t_vw =
-                (vw.array() < mu_l)
-                    .select(mu_l - vw.array(), (vw.array() > mu_u).select(mu_u - vw.array(), 0.0));
-
-            taukappa = (tau + alpha_ * Delta_tau) * (kappa + alpha_ * Delta_kappa);
-            t0 = std::clamp(taukappa, mu_l, mu_u) - taukappa;
-            const double sum_correction = (t_xs.sum() + t_vw.sum() + t0) / (nv + nu + 1);
-            t_xs.array() -= sum_correction;
-            t_vw.array() -= sum_correction;
-            t0 -= sum_correction;
-
-            // Save current directions before correction
-            Delta_x_c = Delta_x;
-            Delta_lambda_c = Delta_lambda;
-            Delta_w_c = Delta_w;
-            Delta_s_c = Delta_s;
-            Delta_v_c = Delta_v;
-            Delta_tau_c = Delta_tau;
-            Delta_kappa_c = Delta_kappa;
-
-            // Solve correction system
-            solve_newton_system(Delta_x_c, Delta_lambda_c, Delta_w_c, Delta_s_c, Delta_v_c,
-                                Delta_tau_c, Delta_kappa_c, ls, theta_vw, b, c, ubi, ubv, delta_x,
-                                delta_y, delta_z, delta_0, x, lambda, w, s, v, tau, kappa, zero_rp,
-                                zero_ru, zero_rd, 0, -t_xs, -t_vw, -t0);
-
-            alpha_c = max_alpha(x, Delta_x_c, v, Delta_v_c, s, Delta_s_c, w, Delta_w_c, tau,
-                                Delta_tau_c, kappa, Delta_kappa_c);
-            if (alpha_c > alpha) {
-                Delta_x = Delta_x_c;
-                Delta_lambda = Delta_lambda_c;
-                Delta_w = Delta_w_c;
-                Delta_s = Delta_s_c;
-                Delta_v = Delta_v_c;
-                Delta_tau = Delta_tau_c;
-                Delta_kappa = Delta_kappa_c;
-                alpha = alpha_c;
-            }
-            if (alpha_c < 1.1 * alpha_)
-                break;
-        }
+        if (!direction_ready) { status_ = "numerical_error"; break; }
 
         // Final update step (with slight back-off)
         alpha *= 0.9995;
-        x += alpha * Delta_x;
-        lambda += alpha * Delta_lambda;
-        s += alpha * Delta_s;
-        v += alpha * Delta_v;
-        w += alpha * Delta_w;
-        tau += alpha * Delta_tau;
-        kappa += alpha * Delta_kappa;
+        if (!std::isfinite(alpha) || alpha <= 0. || alpha > 1.) {
+            status_ = "numerical_error";
+            break;
+        }
+        // Reuse correction storage to stage the entire update. A failed
+        // direction must not contaminate the last valid interior iterate.
+        Delta_x_c = x + alpha * Delta_x;
+        Delta_lambda_c = lambda + alpha * Delta_lambda;
+        Delta_s_c = s + alpha * Delta_s;
+        Delta_v_c = v + alpha * Delta_v;
+        Delta_w_c = w + alpha * Delta_w;
+        Delta_tau_c = tau + alpha * Delta_tau;
+        Delta_kappa_c = kappa + alpha * Delta_kappa;
+        if (!positive_finite(Delta_x_c) || !Delta_lambda_c.allFinite() ||
+            !positive_finite(Delta_s_c) || !positive_finite(Delta_v_c) ||
+            !positive_finite(Delta_w_c) || !std::isfinite(Delta_tau_c) ||
+            Delta_tau_c <= 0. || !std::isfinite(Delta_kappa_c) || Delta_kappa_c <= 0.) {
+            status_ = "numerical_error";
+            break;
+        }
+        x.swap(Delta_x_c);
+        lambda.swap(Delta_lambda_c);
+        s.swap(Delta_s_c);
+        v.swap(Delta_v_c);
+        w.swap(Delta_w_c);
+        tau = Delta_tau_c;
+        kappa = Delta_kappa_c;
+        iterations_ = k + 1;
+    }
+
+    if(status_!="solved" && status_!="primal_infeasible" && status_!="dual_infeasible") {
+        if (!certify_infeasible()) certify_recession();
+    }
+    if(status_=="primal_infeasible" || status_=="dual_infeasible") {
+        primal_vals.resize(cs.size());dual_vals.assign(bs.size(),0.);
+        ipm_presolve::detail::ExactProductSum objective;
+        for(int j=0;j<cs.size();++j) {
+            primal_vals[j]=std::max(lo[j],std::min(0.,hi[j]));
+            objective.add_product(cs[j], primal_vals[j]);
+        }
+        objVal=objective.rounded();
+        return;
     }
 
     // Final solution recovery
-    const double inv_tau = 1.0 / tau;
-    Eigen::VectorXd original_x(As.cols());
-    int free_var = 0;
-    for (int j = 0; j < lo.size(); ++j) {
-        const double l = lo[j];
-        const double h = hi[j];
-        if (l == -infty && h == infty) {
-            original_x[j] = (x[j + free_var] - x[nv_orig + free_var]) * inv_tau;
-            ++free_var;
-        } else if (std::isfinite(l) && std::isfinite(h)) {
-            original_x[j] = l + x[j] * inv_tau;
-        } else if (l == -infty && std::isfinite(h)) {
-            original_x[j] = h - x[j] * inv_tau;
-        } else if (std::isfinite(l) && h == infty) {
-            original_x[j] = l + x[j] * inv_tau;
-        }
-    }
+    const Eigen::VectorXd original_x = refined_primal ? std::move(*refined_primal) : recover_primal();
 
-    objVal = cs.dot(original_x);
-    lambda *= inv_tau;
-    dual_vals.assign(lambda.data(), lambda.data() + lambda.size());
+    ipm_presolve::detail::ExactProductSum recovered_objective;
+    for (int j = 0; j < cs.size(); ++j)
+        recovered_objective.add_product(cs[j], original_x[j]);
+    objVal = recovered_objective.rounded();
+    Eigen::VectorXd original_dual = Eigen::VectorXd::Zero(bs.size());
+    for (int i = 0; i < form.original_rows.size(); ++i)
+        original_dual[form.original_rows[i]] = static_cast<double>((static_cast<long double>(lambda[i]) / tau) *
+                                               cost_divisor / row_divisor[i]);
+    dual_vals.assign(original_dual.data(), original_dual.data() + original_dual.size());
     primal_vals.assign(original_x.data(), original_x.data() + original_x.size());
+    if(!original_x.allFinite() || !original_dual.allFinite() || !std::isfinite(objVal))
+        status_="numerical_error";
 }
 
 #ifdef GUROBI
@@ -832,9 +1001,8 @@ int ip_solver::update_linear_solver(SparseSolver& ls, const Eigen::VectorXd& the
     ls.regP = regP;
     ls.regD = regD;
 
-    // HIPO_LDLT builds the augmented system from A +
-    // theta/regP/regD internally, so skip updating the pre-built S.
-    if (!ls.useInternalAugmentedSolver) {
+    // Keep the full target matrix current for independent solve validation.
+    {
         for (int i = 0; i < ls.n; ++i) {
             ls.S.coeffRef(i, i) = -theta[i] - regP[i];
         }

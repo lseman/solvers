@@ -125,7 +125,7 @@ public:
   Residuals res;
   SparseSolver ls;
   double tau, kappa, tol;
-  int max_iter;
+  int max_iter = 500;
   double infty = std::numeric_limits<double>::infinity();
 
   // Create history of the old values
@@ -142,13 +142,20 @@ public:
 
   std::vector<double> dual_vals;
   std::vector<double> primal_vals;
-  double objVal;
+  double objVal = std::numeric_limits<double>::quiet_NaN();
 
   const std::vector<double> &getDualsRef() const { return dual_vals; }
   const std::vector<double> &getPrimalsRef() const { return primal_vals; }
   std::vector<double> getDuals() const { return dual_vals; }
   std::vector<double> getPrimals() const { return primal_vals; }
   double getObjective() const { return objVal; }
+  const std::string& getStatus() const { return status_; }
+  int getIterations() const { return iterations_; }
+  uint64_t getLinearFallbacks() const { return ls.fallbackFactorizations(); }
+  uint64_t getLinearFallbackSolves() const { return ls.fallbackSolves(); }
+  double getMaxLinearError() const { return ls.maxLinearError(); }
+  const std::vector<double>& getUnboundednessRay() const { return unbounded_ray_; }
+  const std::vector<double>& getPrimalInfeasibilityCertificate() const { return infeasibility_certificate_; }
 
   // create default constructor
   ip_solver() {}
@@ -267,4 +274,9 @@ public:
              const Eigen::VectorXd &c, const Eigen::VectorXd &lb,
              const Eigen::VectorXd &ub, const Eigen::VectorXd &sense,
              double tol = 1e-8);
+private:
+  std::string status_ = "not_solved";
+  int iterations_ = 0;
+  std::vector<double> unbounded_ray_, infeasibility_certificate_;
+
 };

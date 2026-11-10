@@ -149,3 +149,142 @@ def test_cuda_infeasible():
         c, G, np.zeros(0), A, b, l, u, iteration_limit=20000, device="cuda"
     )
     assert status == "primal_infeasible"
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("cost", [1., -1.])
+def test_fixed_variable_both_cost_signs(device, cost):
+    if device == "cuda" and not pdlp.cuda_available():
+        pytest.skip("CUDA not available")
+    c = np.array([cost, -cost])
+    fixed = np.array([2., -3.])
+    G = sp.eye(2, format="csc")
+    h = np.array([-1., -5.])
+    A, b = sp.csc_matrix((0, 2)), np.empty(0)
+    x, y, status, info = pdlp.solve(c, G, h, A, b, fixed, fixed,
+                                   eps_tol=1e-8, device=device)
+    assert status == "optimal"
+    np.testing.assert_allclose(x, fixed, atol=1e-12, rtol=0)
+    assert info["primal_obj"] == pytest.approx(c @ fixed, abs=1e-10)
+    assert info["dual_obj"] == pytest.approx(c @ fixed, abs=1e-8)
+    assert info["dual_residual"] < 1e-8
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_fixed_and_nonfixed_variables(device):
+    if device == "cuda" and not pdlp.cuda_available():
+        pytest.skip("CUDA not available")
+    c = np.array([-1., 1.])
+    G = sp.csc_matrix([[1., 1.]])
+    h = np.array([4.])
+    A, b = sp.csc_matrix((0, 2)), np.empty(0)
+    lower, upper = np.array([2., 0.]), np.array([2., np.inf])
+    x, y, status, info = pdlp.solve(c, G, h, A, b, lower, upper,
+                                   eps_tol=1e-8, device=device)
+    assert status == "optimal"
+    np.testing.assert_allclose(x, [2., 2.], atol=1e-6, rtol=0)
+    assert np.min(G @ x - h) >= -1e-6
+    assert abs(c @ x) < 1e-6
+    assert info["duality_gap"] < 1e-6
+
+
+@pytest.mark.parametrize("rhs", [[-1.], [1., -1.], [-1e-15], [1e308, 1e308]])
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_zero_variable_farkas_certificate(rhs, device):
+    if device == "cuda" and not pdlp.cuda_available():
+        pytest.skip("CUDA not available")
+    b = np.array(rhs)
+    _, _, status, info = pdlp.solve(np.empty(0), sp.csc_matrix((0, 0)), np.empty(0),
+                                   sp.csc_matrix((len(b), 0)), b, np.empty(0), np.empty(0),
+                                   device=device)
+    assert status == "primal_infeasible"
+    ray = info["ray"]
+    assert np.linalg.norm(ray, np.inf) == 1
+    assert np.isfinite(b @ ray) and b @ ray > 0
+    assert info["dual_ray_obj"] == b @ ray
+
+
+@pytest.mark.parametrize("cost", [-1e-15, 1e-15])
+@pytest.mark.parametrize("bounded", [False, True])
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_bounds_only_small_nonzero_cost(cost, bounded, device):
+    if device == "cuda" and not pdlp.cuda_available():
+        pytest.skip("CUDA not available")
+    c = np.array([cost])
+    lower = np.array([-1e20 if bounded else -np.inf])
+    upper = np.array([1e20 if bounded else np.inf])
+    empty, rhs = sp.csc_matrix((0, 1)), np.empty(0)
+    x, _, status, info = pdlp.solve(c, empty, rhs, empty, rhs, lower, upper, device=device)
+    if bounded:
+        assert status == "optimal"
+        assert x[0] == (-1e20 if cost > 0 else 1e20)
+        assert info["primal_obj"] == pytest.approx(-1e5)
+        assert info["dual_obj"] == pytest.approx(-1e5)
+    else:
+        assert status == "dual_infeasible"
+        assert np.isfinite(x).all()
+        assert c @ info["ray"] < 0
+        assert info["primal_ray_obj"] == c @ info["ray"]
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_zero_variable_mixed_rows_certificate(device):
+    if device == "cuda" and not pdlp.cuda_available():
+        pytest.skip("CUDA not available")
+    h, b = np.array([-1., 1e-15]), np.array([-1., 1.])
+    _, _, status, info = pdlp.solve(np.empty(0), sp.csc_matrix((2, 0)), h,
+                                   sp.csc_matrix((2, 0)), b, np.empty(0), np.empty(0),
+                                   device=device)
+    assert status == "primal_infeasible"
+    ray = info["ray"]
+    assert np.all(ray[:2] >= 0)
+    assert np.concatenate((h, b)) @ ray > 0
+    assert info["dual_residual"] == 0
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("bad_input", ["cost_nan", "cost_inf", "rhs_nan", "equality_inf",
+                                      "matrix_nan", "equality_matrix_inf", "lower_nan",
+                                      "reversed_bounds", "lower_pos_inf", "upper_neg_inf",
+                                      "dimension"])
+def test_invalid_numerical_data_rejected(device, bad_input):
+    if device == "cuda" and not pdlp.cuda_available():
+        pytest.skip("CUDA not available")
+    c, G, h = np.ones(1), sp.csc_matrix([[1.]]), np.zeros(1)
+    A, b = sp.csc_matrix([[1.]]), np.ones(1)
+    lower, upper = np.zeros(1), np.full(1, 2.)
+    if bad_input == "cost_nan": c[0] = np.nan
+    elif bad_input == "cost_inf": c[0] = np.inf
+    elif bad_input == "rhs_nan": h[0] = np.nan
+    elif bad_input == "equality_inf": b[0] = np.inf
+    elif bad_input == "matrix_nan": G.data[0] = np.nan
+    elif bad_input == "equality_matrix_inf": A.data[0] = np.inf
+    elif bad_input == "lower_nan": lower[0] = np.nan
+    elif bad_input == "reversed_bounds": lower[0] = 3.
+    elif bad_input == "lower_pos_inf": lower[0] = upper[0] = np.inf
+    elif bad_input == "upper_neg_inf": lower[0] = upper[0] = -np.inf
+    elif bad_input == "dimension": b = np.ones(2)
+    with pytest.raises(ValueError, match="pdlp:"):
+        pdlp.solve(c, G, h, A, b, lower, upper, device=device)
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"eps_tol": np.nan}, {"eps_tol": np.inf}, {"eps_tol": -1.},
+    {"eps_primal_infeasible": np.inf}, {"eps_dual_infeasible": -1.},
+    {"iteration_limit": np.nan}, {"time_sec_limit": -1.},
+    {"iteration_limit": np.inf, "time_sec_limit": np.inf},
+    {"ruiz_iterations": -1}, {"pock_chambolle_alpha": 3.},
+    {"primal_weight_update_smoothing": np.nan},
+])
+def test_invalid_settings_rejected_before_analytic_shortcut(kwargs):
+    empty = sp.csc_matrix((0, 1))
+    with pytest.raises(ValueError, match="pdlp:"):
+        pdlp.solve(np.ones(1), empty, np.empty(0), empty, np.empty(0),
+                   np.zeros(1), np.ones(1), **kwargs)
+
+
+def test_invalid_bounds_rejected_before_analytic_shortcut():
+    empty = sp.csc_matrix((0, 1))
+    with pytest.raises(ValueError, match="bounds"):
+        pdlp.solve(np.ones(1), empty, np.empty(0), empty, np.empty(0),
+                   np.array([2.]), np.array([1.]))

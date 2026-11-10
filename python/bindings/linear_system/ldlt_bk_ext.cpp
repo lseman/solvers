@@ -16,6 +16,8 @@ namespace {
 using SpMat = Eigen::SparseMatrix<double>;
 
 nb::dict solve_dense(const Eigen::MatrixXd& A, const Eigen::VectorXd& b) {
+    if (A.rows() != A.cols() || b.size() != A.rows())
+        throw std::invalid_argument("BK: matrix must be square and rhs size must match");
     BunchKaufmanLDLT solver;
     SparseCSC<double, int32_t> csc = ldlt::fromDense<double, int>(A);
     solver.compute(csc);
@@ -33,25 +35,12 @@ nb::dict solve_dense(const Eigen::MatrixXd& A, const Eigen::VectorXd& b) {
 }
 
 nb::dict solve_generic(nb::object A_obj, const Eigen::Ref<const Eigen::VectorXd>& rhs) {
-    // Check for scipy.sparse: has .toarray() method
-    try {
-        [[maybe_unused]] auto toarray = A_obj.attr("toarray");
-        Eigen::MatrixXd A_dense = nb::cast<Eigen::MatrixXd>(toarray());
-        return solve_dense(A_dense, rhs);
-    } catch (const std::exception& e) {
-        // Not scipy.sparse, fall back: numpy ndarray -> Eigen::MatrixXd
-        try {
-            Eigen::MatrixXd A_dense = nb::cast<Eigen::MatrixXd>(A_obj);
-            return solve_dense(A_dense, rhs);
-        } catch (const std::exception& e2) {
-            nb::dict err;
-            err["x"] = nb::list();
-            err["factorized"] = false;
-            err["inertia"] = nb::make_tuple(0, 0, 0);
-            err["error"] = std::string("Cast failed: ") + e2.what();
-            return err;
-        }
+    // Dispatch on representation only; numerical failures must propagate.
+    if (nb::hasattr(A_obj, "toarray")) {
+        Eigen::MatrixXd A = nb::cast<Eigen::MatrixXd>(A_obj.attr("toarray")());
+        return solve_dense(A, rhs);
     }
+    return solve_dense(nb::cast<Eigen::MatrixXd>(A_obj), rhs);
 }
 
 } // namespace
@@ -110,7 +99,7 @@ NB_MODULE(ldlt_bk, m) {
         solve_generic,
         nb::arg("A"), nb::arg("b"),
         "Factorize A and solve Ax=b. Accepts dense ndarray, scipy.sparse, or Eigen::SparseMatrix. "
-        "Return {x, factorized, inertia}");
+        "Return {x, factorized, inertia}. Singular systems and nonfinite data/results raise errors.");
     m.def(
         "solve",
         [](const Eigen::SparseMatrix< double >& A, const Eigen::VectorXd& b) -> nb::dict {

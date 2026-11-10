@@ -131,16 +131,15 @@ class KKTQuasiDef {
         return update_schur_complement(new_rho);
     }
 
-    // Solve K [x; nu] = [rhs1; rhs2] for x
-    // K = [H, A^T; A, -rho^{-1}] (quasi-definite); nu is only an
-    // intermediate via the Schur complement.
-    Vec solve(const Vec& rhs1, const Vec& rhs2) const {
+    // Solve K [x; y] = [rhs1; rhs2]
+    std::pair<Vec, Vec> solve(const Vec& rhs1, const Vec& rhs2) const {
         Vec t = H_.solve(rhs1);   // t = H^{-1} rhs1
         Vec At = A_times_vec(t);  // At = A t
-        Vec rhs_y = At - rhs2;    // = A*H^{-1}*rhs1 - rhs2
-        Vec nu = S_.solve(rhs_y);
-        Vec ATnu = AT_times_vec(nu);
-        return H_.solve(rhs1 - ATnu);
+        Vec rhs_y = At - rhs2;
+        Vec y = S_.solve(rhs_y);
+        Vec ATy = AT_times_vec(y);
+        Vec x = H_.solve(rhs1 - ATy);
+        return {x, y};
     }
 
    private:
@@ -282,6 +281,7 @@ struct NEFast {
     // M(w) = H + w * G
     SpMat H;           // constant while P, sigma, diag_reg unchanged
     SpMat G;           // A^T diag(rho0) A built once using the *base* rho
+    Vec rho_base;
     SpMat M;           // working matrix = H + w * G
     LDLtDivFree ldlt;  // division-free LDLᵀ wrapper
     bool analyzed = false;
@@ -303,6 +303,7 @@ struct NEFast {
 
         // G = A^T diag(rho_base) A
         SpMat As = create_scaled_A(A, rho_base);  // scales rows by sqrt(rho)
+        this->rho_base = rho_base;
         G = As.transpose() * As;
         G.makeCompressed();
 
@@ -339,6 +340,22 @@ struct NEFast {
     }
 
     Vec solve(const Vec& rhs) const { return ldlt.solve(rhs); }
+
+    // Clipping individual rho entries breaks the scalar-weight assumption.
+    // Refresh G only in that case, while retaining symbolic factorization.
+    bool refactor_with_rho(const SpMat& A, const Vec& rho) {
+        Scalar weight = rho.size() ? rho[0] / rho_base[0] : 1.0;
+        if (rho.size() &&
+            !((rho - weight * rho_base).cwiseAbs().array() <=
+              8 * std::numeric_limits<Scalar>::epsilon() * rho.array()).all()) {
+            SpMat As = create_scaled_A(A, rho);
+            G = As.transpose() * As;
+            G.makeCompressed();
+            rho_base = rho;
+            weight = 1.0;
+        }
+        return refactor_with_weight(weight);
+    }
 };
 
 /// Solver configuration and tuning parameters.
@@ -350,7 +367,7 @@ struct Settings {
 
     // Back-compat with bindings (mirror fields)
     Scalar rho =
-        1e-1;  // DEPRECATED: kept for pybind repr/API; used to init rho0
+        1e-1;  // DEPRECATED: used only when rho0 retains its default
 
     Scalar rho_eq_scale = 1e3;  // multiplier for equality rows (l==u)
     bool adaptive_rho = true;
@@ -395,7 +412,7 @@ struct Settings {
 
 /// Solution and termination result.
 struct Result {
-    std::string status = "max_iter_reached";  /// "solved", "primal_infeasible", "dual_infeasible", "max_iter_reached", "factorization_failed"
+    std::string status = "max_iter_reached";  /// "solved", "primal_infeasible", "dual_infeasible", "max_iter_reached", "factorization_failed", "numerical_error"
     int iters = 0;  /// iterations taken
     Scalar obj_val = std::numeric_limits<Scalar>::quiet_NaN();  /// ½xᵀPx + qᵀx
     Vec x, z, y;  /// primal, slack, dual variables
@@ -468,8 +485,27 @@ inline Residuals compute_residuals(const SpMat& P, const SpMat& A, const Vec& x,
 class sparse_osqp_solver {
    public:
     explicit sparse_osqp_solver(Settings s = Settings{}) : cfg_(s) {
-        // back-compat: if user set Settings.rho (deprecated), propagate to rho0
-        cfg_.rho0 = cfg_.rho;
+        const Settings defaults;
+        // Resolve the legacy alias once. A nondefault canonical setting wins
+        // when both fields are supplied; legacy callers remain supported.
+        if (s.rho0 == defaults.rho0 && s.rho != defaults.rho)
+            cfg_.rho0 = s.rho;
+        if (!std::isfinite(cfg_.rho0) || cfg_.rho0 <= 0 ||
+            !std::isfinite(cfg_.rho_eq_scale) || cfg_.rho_eq_scale <= 0 ||
+            !std::isfinite(cfg_.rho0 * cfg_.rho_eq_scale) ||
+            !std::isfinite(cfg_.rho_min) || cfg_.rho_min <= 0 ||
+            !std::isfinite(cfg_.rho_max) || cfg_.rho_max < cfg_.rho_min)
+            throw std::invalid_argument("OSQP: rho penalties and limits must be finite, positive, and ordered");
+        auto nonnegative = [](Scalar v) { return std::isfinite(v) && v >= 0; };
+        if (!nonnegative(cfg_.sigma) || !nonnegative(cfg_.diag_reg) ||
+            !std::isfinite(cfg_.sigma + cfg_.diag_reg) ||
+            !std::isfinite(cfg_.alpha) || cfg_.alpha <= 0 || cfg_.alpha >= 2 ||
+            !nonnegative(cfg_.eps_abs) || !nonnegative(cfg_.eps_rel) ||
+            !nonnegative(cfg_.eps_pinf) || !nonnegative(cfg_.eps_dinf) ||
+            !nonnegative(cfg_.eq_tol) || !nonnegative(cfg_.polish_delta) ||
+            !nonnegative(cfg_.ruiz_tol) || cfg_.max_iter < 0 || cfg_.check_every <= 0 ||
+            cfg_.polish_refine_steps < 0 || cfg_.ruiz_max_iter < 0)
+            throw std::invalid_argument("OSQP: invalid numerical settings");
     }
 
     /// Solve the QP:
@@ -488,14 +524,69 @@ class sparse_osqp_solver {
         if (A.cols() != n) throw std::invalid_argument("A column dim mismatch");
         if (l.size() != m || u.size() != m)
             throw std::invalid_argument("l,u dim mismatch");
+        if (!q.allFinite())
+            throw std::invalid_argument("OSQP: objective must be finite");
+        for (const SpMat* matrix : {&P, &A}) {
+            for (int j = 0; j < matrix->outerSize(); ++j)
+                for (SpMat::InnerIterator it(*matrix, j); it; ++it)
+                    if (!std::isfinite(it.value()))
+                        throw std::invalid_argument("OSQP: matrix entries must be finite");
+        }
+        for (int i = 0; i < m; ++i) {
+            if (std::isnan(l[i]) || std::isnan(u[i]) || l[i] > u[i] ||
+                l[i] == std::numeric_limits<Scalar>::infinity() ||
+                u[i] == -std::numeric_limits<Scalar>::infinity())
+                throw std::invalid_argument("OSQP: invalid constraint bounds");
+        }
+        if ((x0 && (x0->size() != n || !x0->allFinite())) ||
+            (z0 && (z0->size() != m || !z0->allFinite())) ||
+            (y0 && (y0->size() != m || !y0->allFinite())))
+            throw std::invalid_argument("OSQP: invalid warm start dimensions or values");
+
+        // With no variables the only attainable row value is exactly zero.
+        // Decide this directly rather than applying iterative tolerances to an
+        // analytically known contradiction, however small its magnitude.
+        if (n == 0) {
+            Result out;
+            out.status = "solved";
+            out.obj_val = 0.;
+            out.x = Vec::Zero(0);
+            out.z = project_box(Vec::Zero(m), l, u);
+            out.y = Vec::Zero(m);
+            out.res.pri_inf = inf_norm(out.z);
+            for (int i = 0; i < m; ++i) {
+                if (l[i] > 0. || u[i] < 0.) {
+                    out.status = "primal_infeasible";
+                    out.primal_infeasible = true;
+                    out.y_cert = Vec::Zero(m);
+                    out.y_cert[i] = l[i] > 0. ? -1. : 1.;
+                    break;
+                }
+            }
+            return out;
+        }
+
+        Scalar certificate_curvature_norm = 0.;
+        for (int j = 0; j < P.outerSize(); ++j)
+            for (SpMat::InnerIterator it(P, j); it; ++it)
+                certificate_curvature_norm = std::max(certificate_curvature_norm, std::abs(it.value()));
+
+        // Certificate normalization in row-normalized constraint units.
+        // Under A_i <- t_i A_i, a dual ray maps as y_i <- y_i/t_i;
+        // ||diag(||A_i||_inf) y|| therefore preserves certificate accuracy.
+        Vec certificate_row_norm = Vec::Zero(m);
+        for (int j = 0; j < A.outerSize(); ++j)
+            for (SpMat::InnerIterator it(A, j); it; ++it)
+                certificate_row_norm[it.row()] = std::max(
+                    certificate_row_norm[it.row()], std::abs(it.value()));
+        for (int i = 0; i < m; ++i)
+            if (certificate_row_norm[i] == 0.) certificate_row_norm[i] = 1.;
 
         // ---- Prepare (possibly scaled) problem
         SpMat P_use = P, A_use = A;
         Vec q_use = q, l_use = l, u_use = u;
 
-        // Back-compat: allow deprecated Settings.rho to seed rho0
         Settings cfg = cfg_;
-        cfg.rho0 = cfg_.rho;
 
         // ---- Optional modified Ruiz scaling (skip if problem looks balanced)
         Scaling S;
@@ -507,9 +598,11 @@ class sparse_osqp_solver {
                 P_scale = std::max(P_scale, col_inf_norm(P, j));
             for (int i = 0; i < std::min(5, m); ++i)
                 A_scale = std::max(A_scale, row_inf_norm(A, i));
-            bool needs_scaling = (P_scale > 0) && (A_scale > 0) &&
-                                 (std::max(P_scale, A_scale) /
-                                  std::min(P_scale, A_scale) > 10.0);
+            bool needs_scaling =
+                ((P_scale > 0) && (P_scale < 0.1 || P_scale > 10.0)) ||
+                ((A_scale > 0) && (A_scale < 0.1 || A_scale > 10.0)) ||
+                ((P_scale > 0) && (A_scale > 0) &&
+                 (std::max(P_scale, A_scale) / std::min(P_scale, A_scale) > 10.0));
             if (needs_scaling) {
                 ruiz_equilibrate_modified(P, q, A, l, u, cfg.ruiz_max_iter,
                                           cfg.ruiz_tol, P_use, q_use, A_use,
@@ -581,8 +674,6 @@ class sparse_osqp_solver {
 
         // ---------- Normal-Equations fast cache ----------
         NEFast NEF;
-        Scalar rho_weight =
-            1.0;  // cumulative scaling of rho since NEF.build_once(...)
 
         // Precompute symmetric P once (for H)
         SpMat P_sym = Scalar(0.5) * (P_use + SpMat(P_use.transpose()));
@@ -625,32 +716,30 @@ class sparse_osqp_solver {
         Vec dy_cert, dx_cert;
 
         // Stagnation trackers (for restoration)
-        Scalar best_pri = std::numeric_limits<Scalar>::infinity();
-        Scalar best_dua = std::numeric_limits<Scalar>::infinity();
-        int stall_cnt = 0;
 
         constexpr Scalar kRhoFloor = 1e-30;
 
         for (int k = 0; k < cfg.max_iter; ++k) {
-            // ===== OSQP ADMM steps
+            // ===== OSQP ADMM steps: compute x_tilde_rhs and z_tilde_rhs
             Vec x_tilde_rhs = cfg.sigma * xbar - q_use;
             Vec rho_inv = rho.cwiseInverse();
+            Vec z_tilde_rhs = zbar - rho_inv.cwiseProduct(ybar);
 
-            // ===== Solve KKT or NE for x_tilde
-            // KKT RHS: [sigma*xbar - q; zbar - rho_inv*ybar] (matches official OSQP)
-            // KKT matrix: [H, A^T; A, -rho^{-1}]  (quasi-definite)
-            // The second KKT solution component is nu (dual of the equality-
-            // constrained sub-QP), NOT z_tilde. Official OSQP recovers
-            //   z_tilde = rhs_z + rho^{-1}*nu, which algebraically equals
-            //   z_tilde = A*x_tilde  (from row 2: A*x_tilde - rho^{-1}*nu = rhs_z).
+            if (!x_tilde_rhs.allFinite() || !z_tilde_rhs.allFinite()) {
+                out.iters = k;
+                return map_finalize_and_return("numerical_error");
+            }
+
+            // ===== Solve KKT or NE for [x_tilde; z_tilde]
             Vec x_tilde, z_tilde;
             if (use_kkt) {
-                Vec z_tilde_rhs = (m > 0)
-                                      ? Vec(zbar - rho_inv.cwiseProduct(ybar))
-                                      : Vec(Vec::Zero(0));
-                x_tilde = KKT.solve(x_tilde_rhs, z_tilde_rhs);
+                auto xz_tilde = KKT.solve(x_tilde_rhs, z_tilde_rhs);
+                x_tilde = xz_tilde.first;
+                // The second KKT unknown is the multiplier nu, whereas the
+                // ADMM projection needs A*x_tilde = rhs_z + rho^{-1}*nu.
+                z_tilde = z_tilde_rhs + rho_inv.cwiseProduct(xz_tilde.second);
             } else {
-                Vec rhs = x_tilde_rhs;
+                Vec rhs = cfg.sigma * xbar - q_use;
                 if (m > 0)
                     rhs += A_use.transpose() * (rho.cwiseProduct(zbar) - ybar);
                 x_tilde = NEF.solve(rhs);
@@ -660,40 +749,45 @@ class sparse_osqp_solver {
                     Vec dx_corr = NEF.solve(r_lin);
                     x_tilde += dx_corr;
                 }
-            }
-            // z_tilde = A*x_tilde (both paths; see comment above)
-            if (m > 0) {
                 z_tilde = A_use * x_tilde;
-            } else {
-                z_tilde = Vec::Zero(0);
             }
 
-            // ===== Over-relaxation and (z,y) updates - official OSQP ADMM steps
-            // Official update_z: z = alpha * z_tilde + (1-alpha) * z_prev + rho_inv * y
-            //                   = zbar + alpha*(z_tilde - zbar) + rho_inv * ybar
-            // Official update_y: delta_y = alpha * z_tilde + (1-alpha) * zbar - z_new
-            //                   y = y + rho * delta_y
-            xbar = cfg.alpha * x_tilde + (1.0 - cfg.alpha) * xbar;
+            if (!x_tilde.allFinite() || !z_tilde.allFinite()) {
+                out.iters = k;
+                return map_finalize_and_return("numerical_error");
+            }
 
+            // ===== Over-relaxation and (z,y) updates (scaled) - standard OSQP ADMM steps
+            // Update x: x = alpha * x_tilde + (1 - alpha) * x_prev
+            Vec x_new = cfg.alpha * x_tilde + (1.0 - cfg.alpha) * xbar;
+
+            // Update z: z = alpha * z_tilde + (1 - alpha) * z_prev + rho_inv * y, then project onto [l, u]
             Vec z_new;
             if (m > 0) {
-                z_new = zbar + cfg.alpha * (z_tilde - zbar) + rho_inv.cwiseProduct(ybar);
+                z_new = cfg.alpha * z_tilde + (1.0 - cfg.alpha) * zbar + rho_inv.cwiseProduct(ybar);
                 z_new = project_box(z_new, l_use, u_use);
             } else {
                 z_new = Vec::Zero(0);
             }
 
+            // Update y: delta_y = alpha * z_tilde + (1 - alpha) * z_prev - z;  y = y + rho * delta_y
             Vec y_new;
             if (m > 0) {
-                Vec delta_y = zbar + cfg.alpha * (z_tilde - zbar) - z_new;
+                Vec delta_y = cfg.alpha * z_tilde + (1.0 - cfg.alpha) * zbar - z_new;
                 y_new = ybar + rho.cwiseProduct(delta_y);
             } else {
                 y_new = Vec::Zero(0);
             }
 
-            // Roll
-            zbar = z_new;
-            ybar = y_new;
+            // Commit only finite candidate iterates; preserve the previous
+            // finite state when any part of the step overflows.
+            if (!x_new.allFinite() || !z_new.allFinite() || !y_new.allFinite()) {
+                out.iters = k;
+                return map_finalize_and_return("numerical_error");
+            }
+            xbar.swap(x_new);
+            zbar.swap(z_new);
+            ybar.swap(y_new);
 
             // ===== Check termination / certificates / adaptive rho
             const bool do_check =
@@ -712,6 +806,12 @@ class sparse_osqp_solver {
                 r = compute_residuals(P_use, A_use, xbar, zbar, q_use, ybar);
                 t = compute_thresholds(P_use, A_use, xbar, zbar, q_use, ybar,
                                        cfg);
+            }
+
+            if (!std::isfinite(r.pri_inf) || !std::isfinite(r.dua_inf) ||
+                !std::isfinite(t.eps_pri) || !std::isfinite(t.eps_dua)) {
+                out.iters = k + 1;
+                return map_finalize_and_return("numerical_error");
             }
 
             if (cfg.verbose) {
@@ -737,179 +837,107 @@ class sparse_osqp_solver {
                 out.dual_infeasible = dual_inf_flag;
                 out.y_cert = dy_cert;
                 out.x_cert = dx_cert;
-                return out;
-            }
-
-            // --- Stagnation / restoration heuristic (paper-inspired) ---
-            bool improved =
-                (r.pri_inf < 0.9 * best_pri) || (r.dua_inf < 0.9 * best_dua);
-            best_pri = std::min(best_pri, r.pri_inf);
-            best_dua = std::min(best_dua, r.dua_inf);
-            stall_cnt = improved ? 0 : (stall_cnt + 1);
-
-            const bool bad_numeric =
-                (!std::isfinite(r.pri_inf) || !std::isfinite(r.dua_inf));
-            if (bad_numeric || stall_cnt >= 3) {
-                // Soft restart: adaptive rho boost (stronger if dual stagnation)
-                Scalar rho_boost = (r.dua_inf > 10.0 * r.pri_inf) ? 5.0 : 2.0;
-                if (m > 0) {
-                    rho *= rho_boost;
-                    rho = rho.cwiseMax(cfg.rho_min).cwiseMin(cfg.rho_max);
-                }
-
-                // Reset dual; recenter z on current Ax
-                ybar.setZero();
-                if (m > 0) {
-                    Vec Ax_now = A_use * xbar;
-                    zbar = project_box(Ax_now, l_use, u_use);
-                }
-
-                // Cheap refactorization of linear system
-                if (!use_kkt) {
-                    // NEFast: only change the weight and do numeric refactor
-                    rho_weight *= rho_boost;
-
-                    refactor_count = 0;
-                    while (!NEF.refactor_with_weight(rho_weight)) {
-                        if (cfg.verbose)
-                            std::cerr << "[sOSQP] NE restore refactor failed; "
-                                         "bump diag_reg\n";
-                        if (++refactor_count > cfg.max_refactor)
-                            return map_finalize_and_return(
-                                "factorization_failed");
-
-                        // Rebuild once with higher reg using CURRENT rho as new
-                        // base
-                        if (!NEF.build_once(
-                                P_sym, cfg.sigma,
-                                cfg.diag_reg * std::pow(10.0, refactor_count),
-                                A_use, rho)) {
-                            continue;  // try larger bump
-                        }
-                        rho_weight =
-                            1.0;  // reset because G now reflects current rho
-                        break;
-                    }
-                } else {
-                    // KKT path: rebuild
-                    refactor_count = 0;
-                    if (!KKT.update_rho(rho)) {
-                        refactor_count = 0;
-                        while (!build_kkt(refactor_count)) {
-                            if (cfg.verbose)
-                                std::cerr
-                                    << "[sOSQP] KKT restore rebuild failed; "
-                                       "bump diag_reg\n";
-                            if (++refactor_count > cfg.max_refactor)
-                                return map_finalize_and_return(
-                                    "factorization_failed");
-                        }
-                    }
-                }
-
-                stall_cnt = 0;  // reset window
-                continue;  // skip certs/ρ update this check and iterate again
+                return finalize(out, P, A, q);
             }
 
             // ---- Infeasibility certificates (ORIGINAL space)
-            // Skip certificates during the early iterations (first stall_cnt
-            // checks) to avoid false positives when dx/dy norms are near zero.
-            // Infeasibility certificates are only meaningful once the solver
-            // has had time to make meaningful progress.
-            if (stall_cnt >= 2) {
-                Vec dx_bar = xbar - x_prev;
-                Vec dz_bar = zbar - z_prev2;
-                Vec dy_bar = ybar - y_prev;
+            Vec dx_bar = xbar - x_prev;
+            Vec dz_bar = zbar - z_prev2;
+            Vec dy_bar = ybar - y_prev;
 
-                Vec dx_orig = dx_bar;
-                Vec dy_orig = dy_bar;
-                if (S.enabled) {
-                    dx_orig = S.Dx.cwiseProduct(dx_bar);
-                    dy_orig = (1.0 / S.c) * S.Ez.cwiseProduct(dy_bar);
+            Vec dx_orig = dx_bar;
+            Vec dy_orig = dy_bar;
+            if (S.enabled) {
+                dx_orig = S.Dx.cwiseProduct(dx_bar);
+                dy_orig = (1.0 / S.c) * S.Ez.cwiseProduct(dy_bar);
+            }
+
+            x_prev = xbar;
+            z_prev2 = zbar;
+            y_prev = ybar;
+
+            if (m > 0) {
+                Vec ATdy = A.transpose() * dy_orig;
+                const Scalar dy_norm =
+                    std::max<Scalar>(1e-30, inf_norm(certificate_row_norm.cwiseProduct(dy_orig)));
+                bool pinf1 = (inf_norm(ATdy) <= cfg.eps_pinf * dy_norm);
+                Scalar s2 = 0.0;
+                bool finite_support = true;
+                for (int i = 0; i < m; ++i) {
+                    Scalar ui = std::isfinite(u[i]) ? u[i] : 0.0;
+                    Scalar li = std::isfinite(l[i]) ? l[i] : 0.0;
+                    const Scalar pos = std::max(dy_orig[i], 0.0);
+                    const Scalar neg = std::min(dy_orig[i], 0.0);
+                    if ((!std::isfinite(u[i]) && pos > 0.0) ||
+                        (!std::isfinite(l[i]) && neg < 0.0)) {
+                        finite_support = false;
+                    }
+                    s2 += ui * pos + li * neg;
                 }
+                bool pinf2 = finite_support && (s2 < -cfg.eps_pinf * dy_norm);
+                if (pinf1 && pinf2) {
+                    primal_inf_flag = true;
+                    dy_cert = dy_orig;
+                }
+            }
 
-                x_prev = xbar;
-                z_prev2 = zbar;
-                y_prev = ybar;
+            {
+                const Scalar dx_norm =
+                    std::max<Scalar>(1e-30, inf_norm(dx_orig));
+                Vec Pdx = P * dx_orig;
+                // Test null curvature relative to the Hessian magnitude. An
+                // absolute threshold can classify a positive but small P as zero.
+                bool dinf1 = (static_cast<long double>(inf_norm(Pdx)) <=
+                    cfg.eps_dinf * static_cast<long double>(certificate_curvature_norm) * dx_norm);
+                bool dinf2 = (q.dot(dx_orig) < -cfg.eps_dinf * dx_norm);
 
+                bool dinf3 = true;
                 if (m > 0) {
-                    Vec ATdy = A.transpose() * dy_orig;
-                    const Scalar dy_norm =
-                        std::max<Scalar>(1e-30, inf_norm(dy_orig));
-                    bool pinf1 =
-                        (inf_norm(ATdy) <= cfg.eps_pinf * dy_norm);
-                    Scalar s2 = 0.0;
+                    Vec Adx = A * dx_orig;
                     for (int i = 0; i < m; ++i) {
-                        Scalar ui = std::isfinite(u[i]) ? u[i] : 0.0;
-                        Scalar li = std::isfinite(l[i]) ? l[i] : 0.0;
-                        const Scalar pos = std::max(dy_orig[i], 0.0);
-                        const Scalar neg = std::min(dy_orig[i], 0.0);
-                        s2 += ui * pos + li * neg;
-                    }
-                    bool pinf2 = (s2 <= cfg.eps_pinf * dy_norm);
-                    if (pinf1 && pinf2) {
-                        primal_inf_flag = true;
-                        dy_cert = dy_orig;
-                    }
-                }
-
-                {
-                    const Scalar dx_norm =
-                        std::max<Scalar>(1e-30, inf_norm(dx_orig));
-                    Vec Pdx = P * dx_orig;
-                    bool dinf1 = (inf_norm(Pdx) <= cfg.eps_dinf * dx_norm);
-                    bool dinf2 = (q.dot(dx_orig) <= cfg.eps_dinf * dx_norm);
-
-                    bool dinf3 = true;
-                    if (m > 0) {
-                        Vec Adx = A * dx_orig;
-                        for (int i = 0; i < m; ++i) {
-                            if (std::isfinite(l[i]) &&
-                                std::isfinite(u[i])) {
-                                if (std::fabs(Adx[i]) >
-                                    cfg.eps_dinf * dx_norm) {
-                                    dinf3 = false;
-                                    break;
-                                }
-                            } else if (!std::isfinite(u[i])) {
-                                // only lower bound
-                                if (Adx[i] < -cfg.eps_dinf * dx_norm) {
-                                    dinf3 = false;
-                                    break;
-                                }
-                            } else if (!std::isfinite(l[i])) {
-                                // only upper bound
-                                if (Adx[i] > cfg.eps_dinf * dx_norm) {
-                                    dinf3 = false;
-                                    break;
-                                }
+                        const long double margin = cfg.eps_dinf *
+                            static_cast<long double>(certificate_row_norm[i]) * dx_norm;
+                        if (std::isfinite(l[i]) && std::isfinite(u[i])) {
+                            if (std::fabs(Adx[i]) > margin) {
+                                dinf3 = false;
+                                break;
+                            }
+                        } else if (std::isfinite(l[i])) {  // only lower bound
+                            if (Adx[i] < -margin) {
+                                dinf3 = false;
+                                break;
+                            }
+                        } else if (std::isfinite(u[i])) {  // only upper bound
+                            if (Adx[i] > margin) {
+                                dinf3 = false;
+                                break;
                             }
                         }
                     }
-                    if (dinf1 && dinf2 && dinf3) {
-                        dual_inf_flag = true;
-                        dx_cert = dx_orig;
-                    }
                 }
+                if (dinf1 && dinf2 && dinf3) {
+                    dual_inf_flag = true;
+                    dx_cert = dx_orig;
+                }
+            }
 
-                if (primal_inf_flag || dual_inf_flag) {
-                    Vec x_ret = xbar, z_ret = zbar, y_ret = ybar;
-                    map_solution_from_scaled(S, x_ret, z_ret, y_ret);
-                    out.status =
-                        primal_inf_flag ? "primal_infeasible" : "dual_infeasible";
-                    out.iters = k + 1;
-                    out.x = x_ret;
-                    out.z = z_ret;
-                    out.y = y_ret;
-                    out.res = compute_residuals(P, A, out.x, out.z, q, out.y);
-                    out.obj_val = 0.5 * out.x.dot(P * out.x) + q.dot(out.x);
-                    out.primal_infeasible = primal_inf_flag;
-                    out.dual_infeasible = dual_inf_flag;
-                    out.y_cert = dy_cert;
-                    out.x_cert = dx_cert;
-                    return out;
-                }
-            }  // end stall_cnt >= 2 block
+            if (primal_inf_flag || dual_inf_flag) {
+                Vec x_ret = xbar, z_ret = zbar, y_ret = ybar;
+                map_solution_from_scaled(S, x_ret, z_ret, y_ret);
+                out.status =
+                    primal_inf_flag ? "primal_infeasible" : "dual_infeasible";
+                out.iters = k + 1;
+                out.x = x_ret;
+                out.z = z_ret;
+                out.y = y_ret;
+                out.res = compute_residuals(P, A, out.x, out.z, q, out.y);
+                out.obj_val = 0.5 * out.x.dot(P * out.x) + q.dot(out.x);
+                out.primal_infeasible = primal_inf_flag;
+                out.dual_infeasible = dual_inf_flag;
+                out.y_cert = dy_cert;
+                out.x_cert = dx_cert;
+                return out;
+            }
 
             // ---- Adaptive rho (global rescale). Cheap refactor with NEFast.
             if (cfg.adaptive_rho && m > 0) {
@@ -964,11 +992,11 @@ class sparse_osqp_solver {
                                 }
                             }
                         } else {
-                            // Numeric-only refactor via updated weight
-                            rho_weight *= scale;
+                            // Preserve symbolic analysis; refresh G if clipping
+                            // made the rho update nonproportional.
 
                             refactor_count = 0;
-                            while (!NEF.refactor_with_weight(rho_weight)) {
+                            while (!NEF.refactor_with_rho(A_use, rho)) {
                                 if (cfg.verbose)
                                     std::cerr << "[sOSQP] NE refactor failed; "
                                                  "increasing regularization\n";
@@ -985,7 +1013,6 @@ class sparse_osqp_solver {
                                         A_use, rho)) {
                                     continue;  // try larger bump
                                 }
-                                rho_weight = 1.0;  // base reset
                                 break;
                             }
                         }
@@ -995,18 +1022,17 @@ class sparse_osqp_solver {
         }
 
         // ---- Max iters reached: map back and finalize
-        {
-            Vec x_ret = xbar, z_ret = zbar, y_ret = ybar;
-            map_solution_from_scaled(S, x_ret, z_ret, y_ret);
-            out.x = x_ret;
-            out.z = z_ret;
-            out.y = y_ret;
-            out.res = compute_residuals(P, A, out.x, out.z, q, out.y);
-            out.obj_val = 0.5 * out.x.dot(P * out.x) + q.dot(out.x);
-            out.status = "max_iter_reached";
-            out.iters = cfg_.max_iter;
-            return out;
+        out.iters = cfg.max_iter;
+        map_finalize_and_return("max_iter_reached");
+        // ADMM can identify the correct active set before its residuals meet
+        // the stopping tolerances. A final active-set solve may still recover
+        // an accurate solution within the same ADMM budget. try_polish accepts
+        // only a finite primal-dual pair meeting the original KKT thresholds.
+        if (cfg.polish && cfg.max_iter>0 && out.status=="max_iter_reached") {
+            try_polish(out,P,q,A,l,u);
+            if (out.x_polish) out.status="solved";
         }
+        return finalize(out,P,A,q);
     }
 
    private:
@@ -1016,6 +1042,8 @@ class sparse_osqp_solver {
                      const Vec& q) const {
         out.res = compute_residuals(P, A, out.x, out.z, q, out.y);
         out.obj_val = 0.5 * out.x.dot(P * out.x) + q.dot(out.x);
+        if (!std::isfinite(out.obj_val) || !std::isfinite(out.res.pri_inf) ||
+            !std::isfinite(out.res.dua_inf)) out.status = "numerical_error";
         return out;
     }
 
@@ -1045,9 +1073,9 @@ class sparse_osqp_solver {
             const bool nearL = hasL && (out.z[i] - l[i] <= tau_act);
             const bool nearU = hasU && (u[i] - out.z[i] <= tau_act);
 
-            if (out.y[i] < 0) {
+            if (out.y[i] < 0 && hasL) {
                 L.push_back(i);
-            } else if (out.y[i] > 0) {
+            } else if (out.y[i] > 0 && hasU) {
                 U.push_back(i);
             } else {
                 if (nearL && !nearU)
@@ -1091,6 +1119,21 @@ class sparse_osqp_solver {
         std::sort(Us.begin(), Us.end());
         SpMat AL = take_rows(A, Ls);
         SpMat AU = take_rows(A, Us);
+
+        // Normalize active rows before regularizing the polishing KKT.
+        // Otherwise delta can overwhelm small constraint coefficients and
+        // refinement barely corrects the active-bound residual.
+        auto normalize_rows = [](SpMat& block) {
+            Vec norms = solvers::ruiz::row_inf_norms(block);
+            for (int i = 0; i < norms.size(); ++i)
+                if (norms[i] == 0.) norms[i] = 1.;
+            for (int j = 0; j < block.outerSize(); ++j)
+                for (SpMat::InnerIterator it(block, j); it; ++it)
+                    it.valueRef() /= norms[it.row()];
+            return norms;
+        };
+        const Vec lower_norms = normalize_rows(AL);
+        const Vec upper_norms = normalize_rows(AU);
 
         // Symmetrize P and add small delta on x-block
         SpMat Pp = Scalar(0.5) * (P + SpMat(P.transpose()));
@@ -1148,8 +1191,8 @@ class sparse_osqp_solver {
         Vec rhs(nK);
         rhs.setZero();
         rhs.head(n) = -q;
-        for (int i = 0; i < nL; ++i) rhs[offL + i] = l[Ls[i]];
-        for (int i = 0; i < nU; ++i) rhs[offU + i] = u[Us[i]];
+        for (int i = 0; i < nL; ++i) rhs[offL + i] = l[Ls[i]] / lower_norms[i];
+        for (int i = 0; i < nU; ++i) rhs[offU + i] = u[Us[i]] / upper_norms[i];
 
         // ---- Factor & solve (SparseLU is robust for quasi-definite with small
         // -delta)
@@ -1161,36 +1204,58 @@ class sparse_osqp_solver {
         Vec sol = slu.solve(rhs);
         if (slu.info() != Eigen::Success || !sol.allFinite()) return;
 
-        // ---- Iterative refinement (a few steps)
+        // Factor the regularized system, but refine against the original
+        // KKT equations so delta does not bias the polished solution.
+        auto original_residual = [&](const Vec& point) -> Vec {
+            Vec r = rhs - KKT * point;
+            r.head(n) += delta * point.head(n);
+            r.tail(nL + nU) -= delta * point.tail(nL + nU);
+            return r;
+        };
+        Vec residual = original_residual(sol);
         for (int t = 0; t < cfg_.polish_refine_steps; ++t) {
-            Vec r = rhs - KKT * sol;
-            if (!r.allFinite()) break;
-            const Scalar r_inf = r.lpNorm<Eigen::Infinity>();
-            if (r_inf <= 1e-12) break;
-            Vec d = slu.solve(r);
-            if (slu.info() != Eigen::Success || !d.allFinite()) break;
-            sol += d;
+            if (!residual.allFinite()) return;
+            const Scalar before = inf_norm(residual);
+            if (before <= 1e-12) break;
+            Vec correction = slu.solve(residual);
+            if (slu.info() != Eigen::Success || !correction.allFinite()) break;
+            Vec candidate = sol + correction;
+            Vec next = original_residual(candidate);
+            if (!candidate.allFinite() || !next.allFinite() || inf_norm(next) >= before) break;
+            sol.swap(candidate);
+            residual.swap(next);
         }
 
-        // ---- Extract polished x and check
         Vec xhat = sol.head(n);
-        Vec zhat = (m > 0 ? A * xhat : Vec());
-        Vec zproj = project_box(zhat, l, u);
-
-        Residuals r_pol = compute_residuals(P, A, xhat, zproj, q, out.y);
-        Termination t_pol =
-            compute_thresholds(P, A, xhat, zproj, q, out.y, cfg_);
-
-        // Accept if meets tolerances and (optionally) improves objective
-        if (r_pol.pri_inf <= t_pol.eps_pri && r_pol.dua_inf <= t_pol.eps_dua) {
+        Vec yhat = Vec::Zero(m);
+        for (int i = 0; i < nL; ++i) {
+            const int row = Ls[i];
+            yhat[row] = sol[offL + i] / lower_norms[i];
+            if (l[row] != u[row] && yhat[row] > 0) return;
+        }
+        for (int i = 0; i < nU; ++i) {
+            const int row = Us[i];
+            yhat[row] = sol[offU + i] / upper_norms[i];
+            if (l[row] != u[row] && yhat[row] < 0) return;
+        }
+        Vec zhat = project_box(A * xhat, l, u);
+        const Residuals r_pol = compute_residuals(P, A, xhat, zhat, q, yhat);
+        const Termination t_pol = compute_thresholds(P, A, xhat, zhat, q, yhat, cfg_);
+        const Scalar obj_pol = 0.5 * xhat.dot(P * xhat) + q.dot(xhat);
+        const Scalar roundoff = 32 * std::numeric_limits<Scalar>::epsilon();
+        const Scalar primal_floor = roundoff * (1 + inf_norm(zhat));
+        const Scalar dual_floor = roundoff * (1 + inf_norm(q) + inf_norm(P * xhat));
+        if (std::isfinite(obj_pol) &&
+            r_pol.pri_inf <= t_pol.eps_pri && r_pol.dua_inf <= t_pol.eps_dua &&
+            r_pol.pri_inf <= std::max(out.res.pri_inf, primal_floor) &&
+            r_pol.dua_inf <= std::max(out.res.dua_inf, dual_floor)) {
+            // Keep all returned fields on the same accepted primal-dual pair.
+            out.x = xhat;
+            out.z = zhat;
+            out.y = yhat;
+            out.res = r_pol;
+            out.obj_val = obj_pol;
             out.x_polish = xhat;
-            Scalar obj_pol = 0.5 * xhat.dot(P * xhat) + q.dot(xhat);
-            if (std::isfinite(obj_pol)) {
-                if (!std::isfinite(out.obj_val) ||
-                    obj_pol <= out.obj_val + 1e-12) {
-                    out.obj_val = obj_pol;
-                }
-            }
         }
     }
 

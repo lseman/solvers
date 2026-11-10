@@ -74,3 +74,23 @@ class TestQDLDL:
         x_scipy_arr = np.asarray(x_scipy).ravel()
         diff = float(np.linalg.norm(x_custom - x_scipy_arr)) / max(float(np.linalg.norm(x_scipy_arr)), 1e-300)
         assert diff < 1e-6, f"Solution diff: {diff}"
+
+
+def test_refinement_uses_wider_residuals():
+    n = 6
+    indices = np.arange(n)
+    A = 1.0 / (indices[:, None] + indices[None, :] + 1)
+    b = np.ones(n)
+    original = solve_qdldl(A, b, refine_steps=0)["x"]
+    refined = solve_qdldl(A, b, refine_steps=10)["x"]
+    wide_A = A.astype(np.longdouble)
+    before = np.max(np.abs(wide_A @ original.astype(np.longdouble) - b))
+    after = np.max(np.abs(wide_A @ refined.astype(np.longdouble) - b))
+    assert after <= before
+    if np.finfo(np.longdouble).eps < np.finfo(float).eps:
+        assert after < before / 1.5
+
+
+def test_negative_refinement_steps_rejected():
+    with pytest.raises(ValueError, match="refine_steps"):
+        solve_qdldl(np.eye(2), np.ones(2), refine_steps=-1)

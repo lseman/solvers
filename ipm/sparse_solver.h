@@ -2,10 +2,18 @@
  * @file sparse_solver.h
  * @brief Hybrid sparse linear solver for IPM KKT systems.
  *
- * Provides SparseSolver wrapper with three factorization methods:
+ * Provides SparseSolver wrapper with four primary factorization methods:
  * - CustomSimplicialLDLT (LDLT): Standard sparse LDL^T (sorted-vector optimized)
  * - SupernodalLDLT (SUPERNOODAL): Dense BLAS kernels on supernodes + sparse fallback
- * - FrontalLDLT (FRONTAL): Schur-complement frontal method (SOTA for structured)
+ * - FrontalLDLT (FRONTAL): Schur-complement frontal method
+ * - QDLDLT (QD_LDLT): Bunch-Kaufman pivoting with iterative refinement
+ *
+ * Validate solves against the full stored KKT matrix. If the primary factor
+ * fails or exceeds the componentwise backward-error gate, use pivoted Eigen
+ * SparseLU after reversible power-of-two symmetric equilibration. Residuals
+ * and refinement always target the original matrix. Symbolic analysis is
+ * reused only for identical compressed patterns. Fallback counters identify
+ * this hybrid behavior.
  */
 
 #pragma once
@@ -13,10 +21,17 @@
 #include <Eigen/Dense>
 #include <Eigen/Sparse>
 #include <Eigen/SparseCholesky>
+#include <Eigen/SparseLU>
+#include <memory>
+#include <cstdint>
 #include <numeric>
+#include <iostream>
 
+#include "../ipm/qd_ldlt.h"
 #include "../ipm/hipo_ldlt.h"
 #include "../ipm/normal_eq_ldlt.h"
+#include "linear_solve_quality.h"
+#include "kkt_equilibration.h"
 #include "../linear_system/eigen_interop/ldlt_eigen_interop.h"
 #include "../linear_system/eigen_interop/schur_frontal_eigen_interop.h"
 #include "../linear_system/eigen_interop/supernodal_eigen_interop.h"
@@ -27,8 +42,8 @@
  */
 class SparseSolver {
   public:
-    int n;
-    int m;
+    int n = 0;
+    int m = 0;
     Eigen::VectorXd theta;
     Eigen::VectorXd regP;
     Eigen::VectorXd regD;
@@ -37,6 +52,7 @@ class SparseSolver {
     Eigen::SparseMatrix< double > AD;
     Eigen::SparseMatrix< double > D;
     bool firstFactorization = true;
+    bool useQDLDLT = false;
     bool useInternalAugmentedSolver = false;
 
     enum SolverType {
@@ -46,10 +62,11 @@ class SparseSolver {
         HIPO_LDLT,
         NORMAL_EQ,
         AUTO,
+        QD_LDLT,
     };
 
-    SparseSolver(SolverType type = LDLT)
-        : solverType(type), useInternalAugmentedSolver(type == HIPO_LDLT) {
+    SparseSolver(SolverType type = LDLT) : solverType(type), useQDLDLT(type == QD_LDLT) {
+        useInternalAugmentedSolver = (type == HIPO_LDLT || type == AUTO);
         switch (type) {
         case LDLT:
             solver = new CustomLDLTWrapper();
@@ -60,6 +77,12 @@ class SparseSolver {
         case FRONTAL:
             solver = new FrontalLDLTWrapper();
             break;
+        case QD_LDLT: {
+            auto* w = new QDLDLTWrapper();
+            w->parent = this;
+            solver = w;
+            break;
+        }
         case HIPO_LDLT: {
             auto* w = new HiPOLDLTWrapper();
             w->parent = this;
@@ -78,6 +101,8 @@ class SparseSolver {
             solver = w;
             break;
         }
+        default:
+            throw std::invalid_argument("IPM: invalid linear solver type");
         }
     }
 
@@ -86,19 +111,60 @@ class SparseSolver {
     }
 
     void factorizeMatrix(const Eigen::SparseMatrix< double, Eigen::ColMajor, int >& matrix) {
-        solver->factorizeMatrix(matrix);
+        if (&matrix!=&S) S=matrix;
+        S.makeCompressed();
+        fallback_active_=false; solve_failed_=false; factored_=false;
+        solver->factorizeMatrix(S);
+        factored_=solver->info()==0 || factorFallback();
     }
 
     void reset() {
         solver->reset();
+        fallback_.reset(); fallback_outer_.clear(); fallback_inner_.clear();
+        fallback_exponents_.clear();
+        fallback_active_=false; solve_failed_=false; factored_=false;
+        resetStatistics();
     }
 
+    void resetStatistics() { fallback_factorizations_=fallback_solves_=0; max_linear_error_=0.; }
+    uint64_t fallbackFactorizations() const { return fallback_factorizations_; }
+    uint64_t fallbackSolves() const { return fallback_solves_; }
+    double maxLinearError() const { return max_linear_error_; }
+
     int info() {
-        return solver->info();
+        return factored_ && !solve_failed_ ? 0 : 1;
     }
 
     Eigen::VectorXd solve(const Eigen::VectorXd& rhs) {
-        return solver->solve(rhs);
+        if (rhs.size()!=S.rows()) throw std::invalid_argument("IPM: linear rhs size mismatch");
+        if (!factored_ || !rhs.allFinite()) return failedSolve(rhs.size());
+        solve_failed_=false;
+        Eigen::VectorXd point,residual;
+        long double error=std::numeric_limits< long double >::infinity();
+        if (!fallback_active_) {
+            try { point=solver->solve(rhs); } catch (...) { point=invalidSolution(rhs.size()); }
+            error=ipm::linear_backward_error(S,rhs,point,residual);
+            if (error<=linear_tolerance_) {
+                max_linear_error_=std::max(max_linear_error_,static_cast<double>(error));
+                return point;
+            }
+            if (!factorFallback()) return failedSolve(rhs.size());
+        }
+        auto solve_lu=[&](const Eigen::VectorXd& value) -> Eigen::VectorXd {
+            return ipm::solve_equilibrated(fallback_exponents_,value,
+                [&](const Eigen::VectorXd& scaled) -> Eigen::VectorXd {
+                    ++fallback_solves_;
+                    return fallback_->solve(scaled);
+                });
+        };
+        try {
+            point=solve_lu(rhs);
+            error=ipm::refine_linear_solution(S,rhs,point,solve_lu,
+                8.*std::numeric_limits<double>::epsilon());
+        } catch (...) { return failedSolve(rhs.size()); }
+        if (!(error<=linear_tolerance_)) return failedSolve(rhs.size());
+        max_linear_error_=std::max(max_linear_error_,static_cast<double>(error));
+        return point;
     }
 
     // Query active solver type
@@ -119,47 +185,66 @@ class SparseSolver {
             return "NormalEqLDLT (A Theta^-1 A^T)";
         case AUTO:
             return "Auto (augmented vs normal-eq by fill estimate)";
+        case QD_LDLT:
+            return "QDLDLT (BK+iterative refinement)";
         }
         return "unknown";
     }
 
     /** Switch active solver type. Call before factorize. */
     void setSolverType(SolverType type) {
+        SparseSolver replacement(type);
+        std::swap(solver,replacement.solver);
         solverType = type;
+        useQDLDLT = (type == QD_LDLT);
         useInternalAugmentedSolver = (type == HIPO_LDLT || type == AUTO);
+        if (type == HIPO_LDLT) static_cast<HiPOLDLTWrapper*>(solver)->parent=this;
+        if (type == NORMAL_EQ) static_cast<NormalEqWrapper*>(solver)->parent=this;
+        if (type == AUTO) static_cast<AutoWrapper*>(solver)->parent=this;
+        if (useQDLDLT) static_cast<QDLDLTWrapper*>(solver)->parent=this;
         reset();
-        switch (type) {
-        case LDLT:
-            solver = new CustomLDLTWrapper();
-            break;
-        case SUPERNOODAL:
-            solver = new SupernodalLDLTWrapper();
-            break;
-        case FRONTAL:
-            solver = new FrontalLDLTWrapper();
-            break;
-        case HIPO_LDLT: {
-            auto* w = new HiPOLDLTWrapper();
-            w->parent = this;
-            solver = w;
-            break;
-        }
-        case NORMAL_EQ: {
-            auto* w = new NormalEqWrapper();
-            w->parent = this;
-            solver = w;
-            break;
-        }
-        case AUTO: {
-            auto* w = new AutoWrapper();
-            w->parent = this;
-            solver = w;
-            break;
-        }
-        }
     }
 
   private:
+    using PivotedLU=Eigen::SparseLU<Eigen::SparseMatrix<double>,Eigen::COLAMDOrdering<int>>;
+    std::unique_ptr<PivotedLU> fallback_;
+    std::vector<int> fallback_outer_,fallback_inner_;
+    std::vector<int> fallback_exponents_;
+    bool fallback_active_=false, solve_failed_=false, factored_=false;
+    uint64_t fallback_factorizations_=0,fallback_solves_=0;
+    double max_linear_error_=0.;
+    static constexpr double linear_tolerance_=1e-10;
+
+    static Eigen::VectorXd invalidSolution(Eigen::Index size) {
+        return Eigen::VectorXd::Constant(size,std::numeric_limits<double>::quiet_NaN());
+    }
+    Eigen::VectorXd failedSolve(Eigen::Index size) {
+        solve_failed_=true;
+        return invalidSolution(size);
+    }
+    bool factorFallback() {
+        if (S.rows()!=S.cols() || S.rows()==0 || S.nonZeros()==0) return false;
+        for (int p=0;p<S.nonZeros();++p) if (!std::isfinite(S.valuePtr()[p])) return false;
+        try {
+            auto equilibrated=ipm::equilibrate_symmetric(S);
+            const bool same=fallback_ && fallback_outer_.size()==static_cast<size_t>(S.cols()+1) &&
+                fallback_inner_.size()==static_cast<size_t>(S.nonZeros()) &&
+                std::equal(fallback_outer_.begin(),fallback_outer_.end(),S.outerIndexPtr()) &&
+                std::equal(fallback_inner_.begin(),fallback_inner_.end(),S.innerIndexPtr());
+            if (!same) {
+                fallback_=std::make_unique<PivotedLU>();
+                fallback_->analyzePattern(S);
+                fallback_outer_.assign(S.outerIndexPtr(),S.outerIndexPtr()+S.cols()+1);
+                fallback_inner_.assign(S.innerIndexPtr(),S.innerIndexPtr()+S.nonZeros());
+            }
+            fallback_->factorize(equilibrated.matrix);
+            fallback_exponents_=std::move(equilibrated.exponents);
+            if (fallback_->info()!=Eigen::Success) { fallback_.reset(); return false; }
+            fallback_active_=true;
+            ++fallback_factorizations_;
+            return true;
+        } catch (...) { fallback_.reset(); return false; }
+    }
     SolverType solverType;
 
     struct SolverBase {
@@ -187,11 +272,11 @@ class SparseSolver {
 
         Eigen::VectorXd solve(const Eigen::VectorXd& rhs) override {
             if (info_code != 0 || rhs.size() != static_cast< int >(ldlt.size()))
-                return rhs;
+                return invalidSolution(rhs.size());
             try {
                 return supernodal::solveEigen(ldlt, rhs);
             } catch (...) {
-                return rhs;
+                return invalidSolution(rhs.size());
             }
         }
 
@@ -221,11 +306,11 @@ class SparseSolver {
 
         Eigen::VectorXd solve(const Eigen::VectorXd& rhs) override {
             if (info_code != 0 || rhs.size() != static_cast< int >(ldlt.size()))
-                return rhs;
+                return invalidSolution(rhs.size());
             try {
                 return ldlt::solveEigen< double, int >(ldlt, rhs);
             } catch (...) {
-                return rhs;
+                return invalidSolution(rhs.size());
             }
         }
 
@@ -241,18 +326,12 @@ class SparseSolver {
 
     struct FrontalLDLTWrapper : public SolverBase {
         schur_frontal::FrontalLDLT ldlt;
-        std::shared_ptr< const linsys::SymbolicLDLT > symbolic;
         int info_code = 0;
 
         void factorizeMatrix(
             const Eigen::SparseMatrix< double, Eigen::ColMajor, int >& matrix) override {
             try {
-                const auto csc = schur_frontal::eigen_to_csc(matrix);
-                if (!symbolic || symbolic->size() != matrix.rows() ||
-                    symbolic->patternHash() !=
-                        linsys::symmetric_pattern_hash(csc))
-                    symbolic = schur_frontal::analyze_frontal(matrix);
-                ldlt = schur_frontal::factor_frontal(matrix, symbolic);
+                ldlt = schur_frontal::factor_frontal(matrix);
                 info_code = ldlt.factorized ? 0 : 1;
             } catch (...) {
                 info_code = 1;
@@ -260,9 +339,8 @@ class SparseSolver {
         }
 
         Eigen::VectorXd solve(const Eigen::VectorXd& rhs) override {
-            if (!ldlt.factorized || !ldlt.symbolic ||
-                rhs.size() != ldlt.symbolic->size())
-                return rhs;
+            if (!ldlt.factorized || !ldlt.symbolic || rhs.size() != ldlt.symbolic->size())
+                return invalidSolution(rhs.size());
             std::vector< double > rhs_std(rhs.data(), rhs.data() + rhs.size());
             auto sol = schur_frontal::solve(ldlt, rhs_std);
             return Eigen::Map< Eigen::VectorXd >(sol.data(), static_cast< int >(sol.size()));
@@ -271,8 +349,6 @@ class SparseSolver {
         void reset() override {
             ldlt.fronts.clear();
             ldlt.factorized = false;
-            ldlt.symbolic.reset();
-            symbolic.reset();
         }
 
         int info() override {
@@ -305,7 +381,7 @@ class SparseSolver {
         triplets.reserve(static_cast< size_t >(m) * 5);
         if (S.rows() != n + m || S.cols() != n + m) {
             // S is not the augmented system — return empty
-            std::cerr << "[HiPOLDLT] S size mismatch: " << S.rows() << "x" << S.cols() << " expected "
+            std::cerr << "[QDLDLT] S size mismatch: " << S.rows() << "x" << S.cols() << " expected "
                       << (n + m) << "x" << n << std::endl;
             return A_out;
         }
@@ -322,10 +398,65 @@ class SparseSolver {
         return A_out;
     }
 
-    friend struct HiPOLDLTWrapper;
+    friend struct QDLDLTWrapper;
 
-    /** HiPO wrapper: builds the augmented system from A + theta/regP/regD
-     *  with multifrontal BK pivoting + iterative refinement. */
+    /** QDLDLT wrapper: builds augmented system from A + theta/regP/regD
+     *  with BK pivoting + iterative refinement. */
+    struct QDLDLTWrapper : public SolverBase {
+        SparseSolver* parent = nullptr;
+        ipm::QDLDLT qd;
+        int info_code = 0;
+
+        void
+        factorizeMatrix(const Eigen::SparseMatrix< double, Eigen::ColMajor, int >& /*S*/) override {
+            try {
+                Eigen::SparseMatrix< double, Eigen::ColMajor, int > A_copy(parent->extractA());
+                qd.analyzePattern(A_copy);
+
+                std::vector< ipm::QDReal > theta_v(parent->theta.data(),
+                                                   parent->theta.data() + parent->n);
+                std::vector< ipm::QDReal > regP_v(parent->regP.data(),
+                                                  parent->regP.data() + parent->n);
+                std::vector< ipm::QDReal > regD_v(parent->regD.data(),
+                                                  parent->regD.data() + parent->m);
+                qd.factorize(theta_v, regP_v, regD_v);
+                info_code = 0;
+            } catch (...) {
+                info_code = 1;
+            }
+        }
+
+        Eigen::VectorXd solve(const Eigen::VectorXd& rhs) override {
+            try {
+                std::vector< ipm::QDReal > rhs_v(rhs.data(), rhs.data() + rhs.size());
+                const std::vector< ipm::QDReal > theta_v(parent->theta.data(),
+                                                        parent->theta.data() + parent->n);
+                const std::vector< ipm::QDReal > regP_v(parent->regP.data(),
+                                                       parent->regP.data() + parent->n);
+                const std::vector< ipm::QDReal > regD_v(parent->regD.data(),
+                                                       parent->regD.data() + parent->m);
+                auto result = qd.solveWithRefinement(rhs_v, theta_v, regP_v, regD_v).first;
+                Eigen::VectorXd out(static_cast< int >(result.size()));
+                for (int i = 0; i < static_cast< int >(result.size()); ++i) {
+                    out[i] = result[static_cast< size_t >(i)];
+                }
+                return out;
+            } catch (...) {
+                return invalidSolution(rhs.size());
+            }
+        }
+
+        void reset() override {
+            qd = ipm::QDLDLT();
+            info_code = 0;
+            // parent stays valid — points to SparseSolver::ls member
+        }
+
+        int info() override {
+            return info_code;
+        }
+    };
+
     struct HiPOLDLTWrapper : public SolverBase {
         SparseSolver* parent = nullptr;
         ipm::HiPOLDLT hipo;
@@ -368,7 +499,7 @@ class SparseSolver {
                 }
                 return out;
             } catch (...) {
-                return rhs;
+                return invalidSolution(rhs.size());
             }
         }
 
@@ -429,7 +560,7 @@ class SparseSolver {
                     out[n + i] = dy[static_cast< size_t >(i)];
                 return out;
             } catch (...) {
-                return rhs;
+                return invalidSolution(rhs.size());
             }
         }
 
@@ -492,5 +623,5 @@ class SparseSolver {
         }
     };
 
-    SolverBase* solver;
+    SolverBase* solver=nullptr;
 };

@@ -110,19 +110,22 @@ inline FrontalLDLT factor_frontal(
     // ── Build permuted lower-triangle columns ─────────────────────────────
     // The permuted system: row_new = perm[row_old], col_new = perm[col_old].
     // We only need the lower triangle (row_new >= col_new).
-    const auto& perm = result.symbolic->permutation();
+    const auto& old_to_new = result.symbolic->permutation();
+    bool use_upper = false;
+    for(Int j=0;j<n && !use_upper;++j)
+        for(Eigen::SparseMatrix<double,Eigen::ColMajor,int32_t>::InnerIterator it(A,j);it;++it)
+            if(it.row()<j) { use_upper=true; break; }
 
     using ColEntry = std::pair< Int, Real >; // (row_new, value)
     std::vector< std::vector< ColEntry > > Acols(static_cast< size_t >(n));
 
     for (Int j = 0; j < n; ++j) {
-        Int nc = perm[static_cast< size_t >(j)];
+        Int nc = old_to_new[static_cast< size_t >(j)];
         for (Eigen::SparseMatrix< double, Eigen::ColMajor, int32_t >::InnerIterator it(A, j); it;
              ++it) {
-            Int nr = perm[static_cast< size_t >(it.row())];
-            if (nr < nc)
-                continue; // skip strict upper triangle
-            Acols[static_cast< size_t >(nc)].emplace_back(nr, it.value());
+            if((use_upper && it.row()>j) || (!use_upper && it.row()<j)) continue;
+            const Int nr = old_to_new[static_cast<size_t>(it.row())];
+            Acols[static_cast<size_t>(std::min(nr,nc))].emplace_back(std::max(nr,nc),it.value());
         }
     }
 

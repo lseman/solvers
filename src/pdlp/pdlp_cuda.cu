@@ -103,6 +103,10 @@ __global__ void k_lambda(int n, const double* x, const double* g, const double* 
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
         bool at_l = isfinite(l[i]) && x[i] <= l[i] + eps_tol;
         bool at_u = isfinite(u[i]) && x[i] >= u[i] - eps_tol;
+        if (at_l && at_u && l[i] == u[i]) {
+            lam[i] = g[i];
+            continue;
+        }
         if (at_l && at_u) {
             const bool closer_l = fabs(x[i] - l[i]) <= fabs(u[i] - x[i]);
             at_l = closer_l;
@@ -123,6 +127,36 @@ __global__ void k_pri_res(int m, int m1, const double* Kx, const double* q, doub
 __global__ void k_ray_res(int m, int m1, const double* Kx, double* out) {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < m; i += gridDim.x * blockDim.x) {
         out[i] = i < m1 ? fmax(-Kx[i], 0.0) : fabs(Kx[i]);
+    }
+}
+
+// Support function of the variable box for a = K^T y, and the part
+// that cannot be canceled by bound multipliers because its bound is infinite.
+__global__ void k_farkas_box(int n, const double* a, const double* l, const double* u,
+                             double* support, double* residual) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        support[i] = 0.0;
+        residual[i] = 0.0;
+        if (a[i] > 0.0 && isfinite(u[i])) support[i] = a[i] * u[i];
+        else if (a[i] < 0.0 && isfinite(l[i])) support[i] = a[i] * l[i];
+        else residual[i] = fabs(a[i]);
+    }
+}
+
+__global__ void k_dual_sign_res(int m, int m1, const double* y, double* out) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < m; i += gridDim.x * blockDim.x) {
+        out[i] = i < m1 ? fmax(-y[i], 0.0) : 0.0;
+    }
+}
+
+// Variable-bound recession residual, before ray normalization.
+__global__ void k_box_ray_res(int n, const double* x, const double* l, const double* u,
+                              double* out) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        double r = 0.0;
+        if (isfinite(l[i])) r = fmax(r, -x[i]);
+        if (isfinite(u[i])) r = fmax(r, x[i]);
+        out[i] = r;
     }
 }
 
@@ -362,10 +396,14 @@ struct Dev {
 
         const double dual_norm_inf = dinf_norm(h.bl, yu);
         if (dual_norm_inf > kEpsZero) {
-            const double dual_ray_obj = ddot(h.bl, q_o, yu) / dual_norm_inf;
+            k_farkas_box<<< grid_for(n), kBlock >>>(
+                n, KTy_orig.p(), l_o.p(), u_o.p(), scr_n.p(), gvec.p());
+            k_dual_sign_res<<< grid_for(m), kBlock >>>(m, m1, yu.p(), scr_m.p());
+            const double dual_ray_obj = (ddot(h.bl, q_o, yu) - dsum(scr_n)) / dual_norm_inf;
+            const double dual_residual =
+                std::max(dinf_norm(h.bl, gvec), dinf_norm(h.bl, scr_m)) / dual_norm_inf;
             if (dual_ray_obj > 0) {
-                const double dual_residual = dinf_norm(h.bl, KTy_orig) / dual_norm_inf;
-                const double relative_infeas = dual_residual / dual_ray_obj;
+                const double relative_infeas = detail::certificate_error(dual_residual, dual_ray_obj);
                 if (relative_infeas < s.eps_primal_infeasible) {
                     out.status = "primal_infeasible";
                     out.ray = yu.download() / dual_norm_inf;
@@ -382,8 +420,10 @@ struct Dev {
             const double primal_ray_obj = ddot(h.bl, c_o, xu) / primal_norm_inf;
             if (primal_ray_obj < 0) {
                 k_ray_res<<< grid_for(m), kBlock >>>(m, m1, Kx_orig.p(), scr_m.p());
-                const double max_primal_residual = dinf_norm(h.bl, scr_m) / primal_norm_inf;
-                const double relative_infeas = max_primal_residual / (-primal_ray_obj);
+                k_box_ray_res<<< grid_for(n), kBlock >>>(n, xu.p(), l_o.p(), u_o.p(), scr_n.p());
+                const double max_primal_residual =
+                    std::max(dinf_norm(h.bl, scr_m), dinf_norm(h.bl, scr_n)) / primal_norm_inf;
+                const double relative_infeas = detail::certificate_error(max_primal_residual, -primal_ray_obj);
                 if (relative_infeas < s.eps_dual_infeasible) {
                     out.status = "dual_infeasible";
                     out.ray = xu.download() / primal_norm_inf;
@@ -427,6 +467,7 @@ Result solve_cuda(const Vec& c, const SpMatCsc& G, const Vec& h_rhs, const SpMat
         return solve(c, G, h_rhs, A, b, l, u, settings);
     }
 
+    detail::validate_problem(c, G, h_rhs, A, b, l, u, settings);
     const double start_time = detail::now_sec();
     const auto elapsed = [&] { return detail::now_sec() - start_time; };
 
