@@ -2,6 +2,7 @@
 #include "qp/piqp.h"
 
 #include <nanobind/stl/optional.h>
+#include <nanobind/eigen/sparse.h>
 
 namespace nb = nanobind;
 
@@ -30,6 +31,9 @@ nb::dict result_to_dict(const piqp::PIQPResult& result) {
     out["z"] = result.z;
     out["obj_val"] = result.obj_val;
     out["residuals"] = residuals_to_dict(result.residuals);
+    out["augmented_factorizations"] = result.augmented_factorizations;
+    out["augmented_solves"] = result.augmented_solves;
+    out["max_augmented_backward_error"] = result.max_augmented_backward_error;
     return out;
 }
 
@@ -56,6 +60,8 @@ NB_MODULE(piqp, m) {
         .def_rw("scale_eps", &piqp::PIQPSettings::scale_eps)
         .def_rw("cost_scaling", &piqp::PIQPSettings::cost_scaling);
 
+    // Optional arguments own their data: an optional Eigen::Ref can outlive
+    // the caster's temporary dtype/layout conversion buffer.
     nb::class_<piqp::piqp_solver>(m, "piqp_solver")
         .def(nb::init<piqp::PIQPSettings>(),
              nb::arg("settings") = piqp::PIQPSettings{})
@@ -64,10 +70,10 @@ NB_MODULE(piqp, m) {
             [](piqp::piqp_solver& solver,
                const Eigen::Ref<const solvers_py::DenseMatrix>& P,
                const Eigen::Ref<const piqp::Vector>& q,
-               const std::optional<Eigen::Ref<const solvers_py::DenseMatrix>>& A,
-               const std::optional<Eigen::Ref<const piqp::Vector>>& b,
-               const std::optional<Eigen::Ref<const solvers_py::DenseMatrix>>& G,
-               const std::optional<Eigen::Ref<const piqp::Vector>>& h) -> piqp::piqp_solver& {
+               const std::optional<solvers_py::DenseMatrix>& A,
+               const std::optional<piqp::Vector>& b,
+               const std::optional<solvers_py::DenseMatrix>& G,
+               const std::optional<piqp::Vector>& h) -> piqp::piqp_solver& {
                 auto A_sparse = A ? std::optional<piqp::SparseMatrix>((*A).sparseView()) : std::nullopt;
                 auto G_sparse = G ? std::optional<piqp::SparseMatrix>((*G).sparseView()) : std::nullopt;
                 auto b_vec = b ? std::optional<piqp::Vector>(*b) : std::nullopt;
@@ -77,16 +83,43 @@ NB_MODULE(piqp, m) {
             nb::arg("P"), nb::arg("q"), nb::arg("A") = nb::none(),
             nb::arg("b") = nb::none(), nb::arg("G") = nb::none(),
             nb::arg("h") = nb::none(), nb::rv_policy::reference_internal)
+        .def(
+            "setup",
+            [](piqp::piqp_solver& solver, const piqp::SparseMatrix& P,
+               const piqp::Vector& q, const std::optional<piqp::SparseMatrix>& A,
+               const std::optional<piqp::Vector>& b,
+               const std::optional<piqp::SparseMatrix>& G,
+               const std::optional<piqp::Vector>& h) -> piqp::piqp_solver& {
+                return solver.setup(P, q, A, b, G, h);
+            },
+            nb::arg("P"), nb::arg("q"), nb::arg("A") = nb::none(),
+            nb::arg("b") = nb::none(), nb::arg("G") = nb::none(),
+            nb::arg("h") = nb::none(), nb::rv_policy::reference_internal)
         .def("solve", [](piqp::piqp_solver& solver) { return result_to_dict(solver.solve()); });
+
+    m.def(
+        "solve",
+        [](const piqp::SparseMatrix& P, const piqp::Vector& q,
+           const std::optional<piqp::SparseMatrix>& A,
+           const std::optional<piqp::Vector>& b,
+           const std::optional<piqp::SparseMatrix>& G,
+           const std::optional<piqp::Vector>& h, const piqp::PIQPSettings& settings) {
+            piqp::piqp_solver solver(settings);
+            solver.setup(P, q, A, b, G, h);
+            return result_to_dict(solver.solve());
+        },
+        nb::arg("P"), nb::arg("q"), nb::arg("A") = nb::none(),
+        nb::arg("b") = nb::none(), nb::arg("G") = nb::none(),
+        nb::arg("h") = nb::none(), nb::arg("settings") = piqp::PIQPSettings{});
 
     m.def(
         "solve",
         [](const Eigen::Ref<const solvers_py::DenseMatrix>& P,
            const Eigen::Ref<const piqp::Vector>& q,
-           const std::optional<Eigen::Ref<const solvers_py::DenseMatrix>>& A,
-           const std::optional<Eigen::Ref<const piqp::Vector>>& b,
-           const std::optional<Eigen::Ref<const solvers_py::DenseMatrix>>& G,
-           const std::optional<Eigen::Ref<const piqp::Vector>>& h,
+           const std::optional<solvers_py::DenseMatrix>& A,
+           const std::optional<piqp::Vector>& b,
+           const std::optional<solvers_py::DenseMatrix>& G,
+           const std::optional<piqp::Vector>& h,
            const piqp::PIQPSettings& settings) {
             piqp::piqp_solver solver(settings);
             auto A_sparse = A ? std::optional<piqp::SparseMatrix>((*A).sparseView()) : std::nullopt;

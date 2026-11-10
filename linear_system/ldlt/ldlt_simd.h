@@ -4,6 +4,10 @@
 // SIMD-accelerated kernels for ldlt.h: AVX-512, AVX2, SSE2 with scalar fallback.
 // Mirrored from qdldl.h patterns for consistency.
 
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
 
 // SIMD capability detection
@@ -55,7 +59,7 @@ inline void simd_scale_array(double* __restrict__ x, const double* __restrict__ 
 #if LDLT_HAS_AVX512
     const size_t simd_end = n - (n % 8);
     for (; i < simd_end; i += 8) {
-        if ((i & 63) == 0) {
+        if ((i & 63) == 0 && i + 64 < n) {
             prefetch_read(&scale[i + 64]);
             prefetch_write(&x[i + 64]);
         }
@@ -67,7 +71,7 @@ inline void simd_scale_array(double* __restrict__ x, const double* __restrict__ 
 #elif LDLT_HAS_AVX2
     const size_t simd_end = n - (n % 4);
     for (; i < simd_end; i += 4) {
-        if ((i & 31) == 0) {
+        if ((i & 31) == 0 && i + 32 < n) {
             prefetch_read(&scale[i + 32]);
             prefetch_write(&x[i + 32]);
         }
@@ -92,6 +96,7 @@ inline void simd_scale_array(double* __restrict__ x, const double* __restrict__ 
 
 // SIMD: sparse multiply-accumulate for factorization kernels
 // Computes: x[rows[i]] -= scale * vals[i] for contiguous i
+// Retry overflowing products with fused subtraction to retain finite updates.
 // Used in forward/backward solves for small dense segments
 inline void simd_sparse_macc(double* __restrict__ x, const int32_t* __restrict__ rows,
                              const double* __restrict__ vals, size_t n, double scale) {
@@ -124,7 +129,9 @@ inline void simd_sparse_macc(double* __restrict__ x, const int32_t* __restrict__
         for (int lane = 0; lane < 8; ++lane) {
             const int32_t row = rows[i + lane];
             if (row >= 0) {
-                x[static_cast< size_t >(row)] += tmp8[lane];
+                auto& target = x[static_cast< size_t >(row)];
+                target = std::isfinite(tmp8[lane]) ? target + tmp8[lane]
+                                                   : std::fma(-scale, vals[i + lane], target);
             }
         }
     }
@@ -133,7 +140,9 @@ inline void simd_sparse_macc(double* __restrict__ x, const int32_t* __restrict__
     for (size_t i = simd_end; i < n; ++i) {
         const int32_t j = rows[i];
         if (j >= 0) {
-            x[static_cast< size_t >(j)] -= scale * vals[i];
+            auto& target = x[static_cast< size_t >(j)];
+            const double product = scale * vals[i];
+            target = std::isfinite(product) ? target - product : std::fma(-scale, vals[i], target);
         }
     }
 #elif LDLT_HAS_AVX2
@@ -144,7 +153,7 @@ inline void simd_sparse_macc(double* __restrict__ x, const int32_t* __restrict__
 
     for (size_t i = 0; i < simd_end; i += 4) {
         if (i + prefetch_dist < n) {
-            for (int k = 0; k < 2; ++k) {
+            for (size_t k = 0; k < 2 && i + prefetch_dist + k < n; ++k) {
                 const int32_t r = rows[i + prefetch_dist + k];
                 if (r >= 0)
                     prefetch_write(&x[static_cast< size_t >(r)]);
@@ -161,7 +170,9 @@ inline void simd_sparse_macc(double* __restrict__ x, const int32_t* __restrict__
         for (int lane = 0; lane < 4; ++lane) {
             const int32_t row = rows[i + lane];
             if (row >= 0) {
-                x[static_cast< size_t >(row)] += tmp[lane];
+                auto& target = x[static_cast< size_t >(row)];
+                target = std::isfinite(tmp[lane]) ? target + tmp[lane]
+                                                  : std::fma(-scale, vals[i + lane], target);
             }
         }
     }
@@ -170,7 +181,9 @@ inline void simd_sparse_macc(double* __restrict__ x, const int32_t* __restrict__
     for (size_t i = simd_end; i < n; ++i) {
         const int32_t j = rows[i];
         if (j >= 0) {
-            x[static_cast< size_t >(j)] -= scale * vals[i];
+            auto& target = x[static_cast< size_t >(j)];
+            const double product = scale * vals[i];
+            target = std::isfinite(product) ? target - product : std::fma(-scale, vals[i], target);
         }
     }
 #elif LDLT_HAS_SSE2
@@ -187,7 +200,9 @@ inline void simd_sparse_macc(double* __restrict__ x, const int32_t* __restrict__
         for (int lane = 0; lane < 2; ++lane) {
             const int32_t row = rows[i + lane];
             if (row >= 0) {
-                x[static_cast< size_t >(row)] += tmp[lane];
+                auto& target = x[static_cast< size_t >(row)];
+                target = std::isfinite(tmp[lane]) ? target + tmp[lane]
+                                                  : std::fma(-scale, vals[i + lane], target);
             }
         }
     }
@@ -196,7 +211,9 @@ inline void simd_sparse_macc(double* __restrict__ x, const int32_t* __restrict__
     for (size_t i = simd_end; i < n; ++i) {
         const int32_t j = rows[i];
         if (j >= 0) {
-            x[static_cast< size_t >(j)] -= scale * vals[i];
+            auto& target = x[static_cast< size_t >(j)];
+            const double product = scale * vals[i];
+            target = std::isfinite(product) ? target - product : std::fma(-scale, vals[i], target);
         }
     }
 #else
@@ -204,7 +221,9 @@ inline void simd_sparse_macc(double* __restrict__ x, const int32_t* __restrict__
     for (size_t i = 0; i < n; ++i) {
         const int32_t j = rows[i];
         if (j >= 0) {
-            x[static_cast< size_t >(j)] -= scale * vals[i];
+            auto& target = x[static_cast< size_t >(j)];
+            const double product = scale * vals[i];
+            target = std::isfinite(product) ? target - product : std::fma(-scale, vals[i], target);
         }
     }
 #endif
@@ -259,23 +278,29 @@ inline double simd_strided_dot(const double* __restrict__ a, const double* __res
     double sum = 0.0;
 #if LDLT_HAS_AVX512
     const size_t simd_end = n - (n % 8);
-    const __m512i idx512 = _mm512_set_epi32(7, 6, 5, 4, 3, 2, 1, 0, 7, 6, 5, 4, 3, 2, 1, 0);
+
     for (size_t i = 0; i < simd_end; i += 8) {
-        __m512d va = _mm512_i32gather_pd(&a[i * stride], idx512, 8);
-        __m512d vb = _mm512_i32gather_pd(&b[i * stride], idx512, 8);
+        __m512d va = _mm512_set_pd(a[(i + 7) * stride], a[(i + 6) * stride], a[(i + 5) * stride],
+                                   a[(i + 4) * stride], a[(i + 3) * stride], a[(i + 2) * stride],
+                                   a[(i + 1) * stride], a[i * stride]);
+        __m512d vb = _mm512_set_pd(b[(i + 7) * stride], b[(i + 6) * stride], b[(i + 5) * stride],
+                                   b[(i + 4) * stride], b[(i + 3) * stride], b[(i + 2) * stride],
+                                   b[(i + 1) * stride], b[i * stride]);
         __m512d vmul = _mm512_mul_pd(va, vb);
-        sum += _mm_cvtsd_f64(_mm512_extractf64x2_pd(vmul, 0));
-        sum += _mm_cvtsd_f64(_mm512_extractf64x2_pd(vmul, 1));
+        sum += _mm512_reduce_add_pd(vmul);
     }
 #elif LDLT_HAS_AVX2
     const size_t simd_end = n - (n % 4);
-    const __m128i idx256 = _mm_set_epi32(3, 2, 1, 0);
+
     for (size_t i = 0; i < simd_end; i += 4) {
-        __m256d va = _mm256_i32gather_pd(&a[i * stride], idx256, 8);
-        __m256d vb = _mm256_i32gather_pd(&b[i * stride], idx256, 8);
+        __m256d va = _mm256_set_pd(a[(i + 3) * stride], a[(i + 2) * stride], a[(i + 1) * stride],
+                                   a[i * stride]);
+        __m256d vb = _mm256_set_pd(b[(i + 3) * stride], b[(i + 2) * stride], b[(i + 1) * stride],
+                                   b[i * stride]);
         __m256d vmul = _mm256_mul_pd(va, vb);
-        sum += _mm_cvtsd_f64(_mm256_extractf128_pd(vmul, 0));
-        sum += _mm_cvtsd_f64(_mm256_extractf128_pd(vmul, 1));
+        double lanes[4];
+        _mm256_storeu_pd(lanes, vmul);
+        sum += lanes[0] + lanes[1] + lanes[2] + lanes[3];
     }
 #elif LDLT_HAS_SSE2
     const size_t simd_end = n - (n % 2);
@@ -289,6 +314,8 @@ inline double simd_strided_dot(const double* __restrict__ a, const double* __res
         __m128d vshuf = _mm_shuffle_pd(vmul, vmul, 1);
         sum += _mm_cvtsd_f64(vshuf);
     }
+#else
+    const size_t simd_end = 0;
 #endif
 
     for (size_t i = simd_end; i < n; ++i)
@@ -314,11 +341,9 @@ inline void simd_scatter_masked(double* __restrict__ out, const double* __restri
     const size_t simd_end = n - (n % 8);
     for (size_t i = 0; i < simd_end; i += 8) {
         __m512d vsrc = _mm512_loadu_pd(&src[i]);
-        __m512i vidx = _mm512_loadu_epi32(&indices[i]);
-        __m512i cmp = _mm512_cmpgt_epi32(vidx, _mm512_setzero_si512());
-        unsigned mask = _mm512_movemask_ps(_mm512_castsi512_ps(cmp));
-        _mm512_mask_i32scatter_pd(out, static_cast< unsigned char >(mask & 0xFF), &indices[i], vsrc,
-                                  8);
+        const __m256i vidx = _mm256_loadu_si256(reinterpret_cast< const __m256i* >(indices + i));
+        const __mmask8 mask = _mm256_cmp_epi32_mask(vidx, _mm256_setzero_si256(), _MM_CMPINT_GE);
+        _mm512_mask_i32scatter_pd(out, mask, vidx, vsrc, 8);
     }
 #elif LDLT_HAS_AVX2
     const size_t simd_end = n - (n % 4);
@@ -342,6 +367,8 @@ inline void simd_scatter_masked(double* __restrict__ out, const double* __restri
         if (i1 >= 0)
             out[static_cast< size_t >(i1)] = src[i + 1];
     }
+#else
+    const size_t simd_end = 0;
 #endif
 
     for (size_t i = simd_end; i < n; ++i) {
@@ -358,17 +385,18 @@ inline void simd_gather_permute(const double* __restrict__ src, const int32_t* _
         return;
 #if LDLT_HAS_AVX512
     const size_t simd_end = n - (n % 8);
-    const __m512i idx = _mm512_set_epi32(7, 6, 5, 4, 3, 2, 1, 0, 7, 6, 5, 4, 3, 2, 1, 0);
+
     for (size_t i = 0; i < simd_end; i += 8) {
-        __m512i vperm = _mm512_loadu_epi32(&indices[i]);
-        __m512d vgather = _mm512_i32gather_pd(src, vperm, 8);
+        __m256i vperm = _mm256_loadu_si256(reinterpret_cast< const __m256i* >(indices + i));
+        __m512d vgather = _mm512_i32gather_pd(vperm, src, 8);
         _mm512_storeu_pd(&out[i], vgather);
     }
 #elif LDLT_HAS_AVX2
     const size_t simd_end = n - (n % 4);
-    const __m128i idx4 = _mm_set_epi32(3, 2, 1, 0);
+
     for (size_t i = 0; i < simd_end; i += 4) {
-        __m256d vgather = _mm256_i32gather_pd(src, idx4, 8);
+        __m256d vgather = _mm256_i32gather_pd(
+            src, _mm_loadu_si128(reinterpret_cast< const __m128i* >(indices + i)), 8);
         _mm256_storeu_pd(&out[i], vgather);
     }
 #elif LDLT_HAS_SSE2
@@ -377,6 +405,8 @@ inline void simd_gather_permute(const double* __restrict__ src, const int32_t* _
         out[i] = src[static_cast< size_t >(indices[i])];
         out[i + 1] = src[static_cast< size_t >(indices[i + 1])];
     }
+#else
+    const size_t simd_end = 0;
 #endif
 
     for (size_t i = simd_end; i < n; ++i)

@@ -42,7 +42,10 @@ qdldl23::SparseD32 dense_upper_to_csc(const Eigen::Ref< const DenseMatrix >& A) 
 }
 
 nb::dict solve_dense(const Eigen::Ref< const DenseMatrix >& A,
-                     const Eigen::Ref< const Eigen::VectorXd >& b) {
+                     const Eigen::Ref< const Eigen::VectorXd >& b, int refine_steps) {
+    if (refine_steps < 0) {
+        throw std::invalid_argument("refine_steps must be nonnegative");
+    }
     auto csc = dense_upper_to_csc(A);
     if (b.size() != csc.n) {
         throw std::invalid_argument("b dimension mismatch");
@@ -53,6 +56,7 @@ nb::dict solve_dense(const Eigen::Ref< const DenseMatrix >& A,
 
     Eigen::VectorXd x = b;
     qdldl23::solve(factors, x.data());
+    qdldl23::refine(csc, factors, x.data(), b.data(), refine_steps);
 
     nb::dict out;
     out["x"] = x;
@@ -67,5 +71,8 @@ NB_MODULE(qdldl, m) {
     m.doc() = "nanobind wrappers for QDLDL-style sparse LDLT factorization";
 
     m.def("solve", &solve_dense, nb::arg("A"), nb::arg("b"),
-          "Solve Ax=b from the upper triangle of a dense symmetric matrix.");
+          nb::arg("refine_steps") = 2,
+          "Solve Ax=b from the upper triangle of a dense symmetric matrix. "
+          "Refinement uses wider residuals and keeps only improving corrections; "
+          "set refine_steps=0 to disable it.");
 }

@@ -1,0 +1,568 @@
+{
+  "environment": {
+    "python": "3.14.8",
+    "numpy": "2.5.2",
+    "highs": "1.15.1",
+    "modules": {
+      "piqp": "/tmp/solvers-accuracy-build/piqp.cpython-314-x86_64-linux-gnu.so",
+      "osqp": "/tmp/solvers-accuracy-build/osqp.cpython-314-x86_64-linux-gnu.so"
+    }
+  },
+  "settings": {
+    "backends": [
+      "piqp",
+      "osqp"
+    ],
+    "tolerance": 1e-08,
+    "gate": 1e-07,
+    "piqp_max_iter": 300,
+    "osqp_max_iter": 4000,
+    "source_url": [],
+    "output": "/data/dev/.solvers-validation/qp-public-final.json"
+  },
+  "models": [
+    {
+      "name": "atwood0.mps",
+      "path": "/data/dev/chomp/solvers/python/test_solvers/data/atwood0.mps",
+      "source_url": "https://raw.githubusercontent.com/ERGO-Code/HiGHS/master/check/instances/atwood0.mps",
+      "sha256": "69fbfff2ecfeac043959efb241a72d51a9f3aa13191b8b542f1ca9f3b5fe65fb",
+      "variables": 51,
+      "rows": 53,
+      "hessian_nnz": 2500,
+      "reference_objective": 0.041634707649822376
+    },
+    {
+      "name": "primal1.mps",
+      "path": "/data/dev/.solvers-validation/heldout-mps/primal1.mps",
+      "source_url": "https://raw.githubusercontent.com/ERGO-Code/HiGHS/master/check/instances/primal1.mps",
+      "sha256": "16c6658468f80c73bf380857bb8e3ff15e312a0a4d9e632f9f7aa794bf771b91",
+      "variables": 325,
+      "rows": 410,
+      "hessian_nnz": 324,
+      "reference_objective": -0.035012965733477314
+    },
+    {
+      "name": "qjh.mps",
+      "path": "/data/dev/.solvers-validation/heldout-mps/qjh.mps",
+      "source_url": "https://raw.githubusercontent.com/ERGO-Code/HiGHS/master/check/instances/qjh.mps",
+      "sha256": "f6dc64e953f3e9e218a57b4975b63bf820ed0f0629c2e5ad9d332aa598468a88",
+      "variables": 3,
+      "rows": 4,
+      "hessian_nnz": 5,
+      "reference_objective": -5.249999999999376
+    },
+    {
+      "name": "afiro.mps",
+      "path": "/tmp/solvers-real-lp/afiro.mps",
+      "source_url": "https://raw.githubusercontent.com/ERGO-Code/HiGHS/master/check/instances/afiro.mps",
+      "sha256": "9cd304f02717cbd6f85068cb777b69d28539b22a4868ae0f0fb425f514f0eea5",
+      "variables": 32,
+      "rows": 59,
+      "hessian_nnz": 0,
+      "reference_objective": -464.75314285714285
+    },
+    {
+      "name": "adlittle.mps",
+      "path": "/tmp/solvers-real-lp/adlittle.mps",
+      "source_url": "https://raw.githubusercontent.com/ERGO-Code/HiGHS/master/check/instances/adlittle.mps",
+      "sha256": "ed99da009e35279828219ff7f04a2cd4f170692bedf58f704b622338e4adc1f9",
+      "variables": 97,
+      "rows": 153,
+      "hessian_nnz": 0,
+      "reference_objective": 225494.9631623803
+    },
+    {
+      "name": "israel.mps",
+      "path": "/tmp/solvers-real-lp/israel.mps",
+      "source_url": "https://raw.githubusercontent.com/ERGO-Code/HiGHS/master/check/instances/israel.mps",
+      "sha256": "09ff7b847b40ac47e23ab8925846806d76e31b65b76b98a31437d08d74e339eb",
+      "variables": 142,
+      "rows": 316,
+      "hessian_nnz": 0,
+      "reference_objective": -896644.8218630459
+    }
+  ],
+  "records": [
+    {
+      "model": "atwood0.mps",
+      "backend": "piqp",
+      "status": "solved",
+      "iterations": 12,
+      "solve_ms": 1.2095860147383064,
+      "reported_residuals": {
+        "eq_inf": 6.45261621912141e-13,
+        "ineq_inf": 5.208704581539218e-13,
+        "stat_inf": 6.005335802033285e-11,
+        "gap": 1.3970448409228453e-10
+      },
+      "passed": true,
+      "finite": true,
+      "objective": 0.041634707772089115,
+      "relative_objective_error": 1.1737967094988357e-10,
+      "primal_error": 3.224693190424788e-13,
+      "stationarity_error": 2.697046002392497e-11,
+      "dual_sign_error": 0.0,
+      "complementarity_error": 1.2806292630070677e-10
+    },
+    {
+      "model": "atwood0.mps",
+      "backend": "osqp",
+      "status": "solved",
+      "iterations": 4000,
+      "solve_ms": 18.039275018963963,
+      "reported_residuals": {
+        "pri_inf": 1.4210854715202004e-14,
+        "dua_inf": 1.4710455076283324e-14
+      },
+      "passed": true,
+      "finite": true,
+      "objective": 0.04163470764976683,
+      "relative_objective_error": 5.33235759646946e-14,
+      "primal_error": 1.1548278219158843e-14,
+      "stationarity_error": 6.70740507066747e-15,
+      "dual_sign_error": 0.0,
+      "complementarity_error": 3.507153908175902e-14
+    },
+    {
+      "model": "primal1.mps",
+      "backend": "piqp",
+      "status": "solved",
+      "iterations": 12,
+      "solve_ms": 17.177192989038303,
+      "reported_residuals": {
+        "eq_inf": 0.0,
+        "ineq_inf": 9.056828637749037e-15,
+        "stat_inf": 2.0728875580063088e-09,
+        "gap": 3.479972143782817e-10
+      },
+      "passed": true,
+      "finite": true,
+      "objective": -0.03501296565124616,
+      "relative_objective_error": 7.944939123135351e-11,
+      "primal_error": 0.0,
+      "stationarity_error": 2.0728853587081766e-09,
+      "dual_sign_error": 0.0,
+      "complementarity_error": 3.226563473727104e-10
+    },
+    {
+      "model": "primal1.mps",
+      "backend": "osqp",
+      "status": "solved",
+      "iterations": 116,
+      "solve_ms": 10.191635024966672,
+      "reported_residuals": {
+        "pri_inf": 6.586374848294163e-10,
+        "dua_inf": 1.930970797842102e-08
+      },
+      "passed": true,
+      "finite": true,
+      "objective": -0.0350129656661025,
+      "relative_objective_error": 6.509562021723765e-11,
+      "primal_error": 6.316252452625595e-10,
+      "stationarity_error": 1.4126721367430348e-08,
+      "dual_sign_error": 1.734723475976807e-18,
+      "complementarity_error": 2.1644862427120284e-10
+    },
+    {
+      "model": "qjh.mps",
+      "backend": "piqp",
+      "status": "solved",
+      "iterations": 5,
+      "solve_ms": 0.06921699969097972,
+      "reported_residuals": {
+        "eq_inf": 0.0,
+        "ineq_inf": 4.447129329026016e-09,
+        "stat_inf": 6.919377671764638e-10,
+        "gap": 1.8962465819782892e-08
+      },
+      "passed": true,
+      "finite": true,
+      "objective": -5.249999991884319,
+      "relative_objective_error": 1.298409009059661e-09,
+      "primal_error": 0.0,
+      "stationarity_error": 2.306458888673171e-10,
+      "dual_sign_error": 0.0,
+      "complementarity_error": 1.2019803674601575e-09
+    },
+    {
+      "model": "qjh.mps",
+      "backend": "osqp",
+      "status": "solved",
+      "iterations": 56,
+      "solve_ms": 0.07670701597817242,
+      "reported_residuals": {
+        "pri_inf": 0.0,
+        "dua_inf": 1.1102230246251565e-16
+      },
+      "passed": true,
+      "finite": true,
+      "objective": -5.25,
+      "relative_objective_error": 9.987566329528906e-14,
+      "primal_error": 0.0,
+      "stationarity_error": 4.071179157683069e-17,
+      "dual_sign_error": 0.0,
+      "complementarity_error": 1.4608197692436271e-18
+    },
+    {
+      "model": "afiro.mps",
+      "backend": "piqp",
+      "status": "max_iter",
+      "iterations": 300,
+      "solve_ms": 3.53266199817881,
+      "reported_residuals": {
+        "eq_inf": 17.081653825873758,
+        "ineq_inf": 59.88151876519988,
+        "stat_inf": 1.430511474609375e-06,
+        "gap": 2437247305939.632
+      },
+      "passed": false,
+      "finite": true,
+      "objective": 30.29281713869471,
+      "relative_objective_error": 1.0628934395568415,
+      "primal_error": 17.081653825873754,
+      "stationarity_error": 7.066062487489709e-17,
+      "dual_sign_error": 0.0,
+      "complementarity_error": 66657101955.46165
+    },
+    {
+      "model": "afiro.mps",
+      "backend": "osqp",
+      "status": "solved",
+      "iterations": 686,
+      "solve_ms": 1.1477980006020516,
+      "reported_residuals": {
+        "pri_inf": 4.388210896877354e-06,
+        "dua_inf": 7.086077857820783e-08
+      },
+      "passed": false,
+      "finite": true,
+      "objective": -464.75311571527646,
+      "relative_objective_error": 5.827521896166897e-08,
+      "primal_error": 2.0953763374825796e-06,
+      "stationarity_error": 7.086077355695824e-08,
+      "dual_sign_error": 5.551115123125783e-17,
+      "complementarity_error": 8.108955609283857e-08
+    },
+    {
+      "model": "adlittle.mps",
+      "backend": "piqp",
+      "status": "numerical_error",
+      "iterations": 32,
+      "solve_ms": 2.394483017269522,
+      "reported_residuals": {
+        "eq_inf": 60.28407105572978,
+        "ineq_inf": 81.85293405999924,
+        "stat_inf": 0.0006811504463257734,
+        "gap": 159009999775.95978
+      },
+      "passed": false,
+      "finite": true,
+      "objective": 378313.67936892586,
+      "relative_objective_error": 0.6777004522094277,
+      "primal_error": 27.586220832037487,
+      "stationarity_error": 1.0287728687761221e-07,
+      "dual_sign_error": 0.0,
+      "complementarity_error": 375507.0183542461
+    },
+    {
+      "model": "adlittle.mps",
+      "backend": "osqp",
+      "status": "max_iter_reached",
+      "iterations": 4000,
+      "solve_ms": 23.144346982007846,
+      "reported_residuals": {
+        "pri_inf": 0.052156508260008394,
+        "dua_inf": 0.034917193354033316
+      },
+      "passed": false,
+      "finite": true,
+      "objective": 225299.17970638582,
+      "relative_objective_error": 0.0008682348599450614,
+      "primal_error": 0.03533835788634557,
+      "stationarity_error": 0.01933916633759858,
+      "dual_sign_error": 8.881784197001244e-16,
+      "complementarity_error": 0.0011177281026414473
+    },
+    {
+      "model": "israel.mps",
+      "backend": "piqp",
+      "status": "numerical_error",
+      "iterations": 36,
+      "solve_ms": 17.390803986927494,
+      "reported_residuals": {
+        "eq_inf": 0.0,
+        "ineq_inf": 49345.63969869321,
+        "stat_inf": 7.62939453125e-06,
+        "gap": 14609092370109.41
+      },
+      "passed": false,
+      "finite": true,
+      "objective": 4727788.648061025,
+      "relative_objective_error": 6.272748205347852,
+      "primal_error": 3849.9927094017803,
+      "stationarity_error": 4.3381482366904966e-10,
+      "dual_sign_error": 0.0,
+      "complementarity_error": 3361511.9285883806
+    },
+    {
+      "model": "israel.mps",
+      "backend": "osqp",
+      "status": "max_iter_reached",
+      "iterations": 4000,
+      "solve_ms": 111.37582900119014,
+      "reported_residuals": {
+        "pri_inf": 982.6750894621077,
+        "dua_inf": 1.895610596946483
+      },
+      "passed": false,
+      "finite": true,
+      "objective": -1485083.1923697146,
+      "relative_objective_error": 0.6562662270415922,
+      "primal_error": 504.1866629045815,
+      "stationarity_error": 0.006195576807586126,
+      "dual_sign_error": 2.2148949341271868e-18,
+      "complementarity_error": 4.157761320680291
+    }
+  ],
+  "passed": 6,
+  "total": 12,
+  "before_after": [
+    {
+      "model": "atwood0.mps",
+      "backend": "piqp",
+      "before": {
+        "status": "solved",
+        "iterations": 12,
+        "relative_objective_error": 1.1737967094988357e-10,
+        "primal_error": 3.224693190424788e-13,
+        "stationarity_error": 2.697046002392497e-11,
+        "dual_sign_error": 0.0,
+        "complementarity_error": 1.2806292630070677e-10,
+        "reported_residuals": {
+          "eq_inf": 6.45261621912141e-13,
+          "ineq_inf": 5.208704581539218e-13,
+          "stat_inf": 6.005335802033285e-11,
+          "gap": 1.3970448409228453e-10
+        }
+      },
+      "after": {
+        "status": "solved",
+        "iterations": 12,
+        "relative_objective_error": 1.1737967094988357e-10,
+        "primal_error": 3.224693190424788e-13,
+        "stationarity_error": 2.697046002392497e-11,
+        "dual_sign_error": 0.0,
+        "complementarity_error": 1.2806292630070677e-10,
+        "reported_residuals": {
+          "eq_inf": 6.45261621912141e-13,
+          "ineq_inf": 5.208704581539218e-13,
+          "stat_inf": 6.005335802033285e-11,
+          "gap": 1.3970448409228453e-10
+        }
+      }
+    },
+    {
+      "model": "atwood0.mps",
+      "backend": "osqp",
+      "before": {
+        "status": "max_iter_reached",
+        "iterations": 4000,
+        "relative_objective_error": 5.000924676962238e-05,
+        "primal_error": 1.579290813870342e-05,
+        "stationarity_error": 7.767521779964372e-08,
+        "dual_sign_error": 0.0,
+        "complementarity_error": 4.778461478728055e-05,
+        "reported_residuals": {
+          "pri_inf": 1.579290813870342e-05,
+          "dua_inf": 1.6999870766643e-07
+        }
+      },
+      "after": {
+        "status": "solved",
+        "iterations": 4000,
+        "relative_objective_error": 5.33235759646946e-14,
+        "primal_error": 1.1548278219158843e-14,
+        "stationarity_error": 6.70740507066747e-15,
+        "dual_sign_error": 0.0,
+        "complementarity_error": 3.507153908175902e-14,
+        "reported_residuals": {
+          "pri_inf": 1.4210854715202004e-14,
+          "dua_inf": 1.4710455076283324e-14
+        }
+      }
+    },
+    {
+      "model": "primal1.mps",
+      "backend": "piqp",
+      "before": {
+        "status": "solved",
+        "iterations": 12,
+        "relative_objective_error": 7.944939123135351e-11,
+        "primal_error": 0.0,
+        "stationarity_error": 2.0728853587081766e-09,
+        "dual_sign_error": 0.0,
+        "complementarity_error": 3.226563473727104e-10,
+        "reported_residuals": {
+          "eq_inf": 0.0,
+          "ineq_inf": 9.056828637749037e-15,
+          "stat_inf": 2.0728875580063088e-09,
+          "gap": 3.479972143782817e-10
+        }
+      },
+      "after": {
+        "status": "solved",
+        "iterations": 12,
+        "relative_objective_error": 7.944939123135351e-11,
+        "primal_error": 0.0,
+        "stationarity_error": 2.0728853587081766e-09,
+        "dual_sign_error": 0.0,
+        "complementarity_error": 3.226563473727104e-10,
+        "reported_residuals": {
+          "eq_inf": 0.0,
+          "ineq_inf": 9.056828637749037e-15,
+          "stat_inf": 2.0728875580063088e-09,
+          "gap": 3.479972143782817e-10
+        }
+      }
+    },
+    {
+      "model": "primal1.mps",
+      "backend": "osqp",
+      "before": {
+        "status": "solved",
+        "iterations": 116,
+        "relative_objective_error": 6.509562021723765e-11,
+        "primal_error": 6.316252452625595e-10,
+        "stationarity_error": 1.4126721367430348e-08,
+        "dual_sign_error": 1.734723475976807e-18,
+        "complementarity_error": 2.1644862427120284e-10,
+        "reported_residuals": {
+          "pri_inf": 6.586374848294163e-10,
+          "dua_inf": 1.930970797842102e-08
+        }
+      },
+      "after": {
+        "status": "solved",
+        "iterations": 116,
+        "relative_objective_error": 6.509562021723765e-11,
+        "primal_error": 6.316252452625595e-10,
+        "stationarity_error": 1.4126721367430348e-08,
+        "dual_sign_error": 1.734723475976807e-18,
+        "complementarity_error": 2.1644862427120284e-10,
+        "reported_residuals": {
+          "pri_inf": 6.586374848294163e-10,
+          "dua_inf": 1.930970797842102e-08
+        }
+      }
+    },
+    {
+      "model": "qjh.mps",
+      "backend": "piqp",
+      "before": {
+        "status": "solved",
+        "iterations": 5,
+        "relative_objective_error": 1.298409009059661e-09,
+        "primal_error": 0.0,
+        "stationarity_error": 2.306458888673171e-10,
+        "dual_sign_error": 0.0,
+        "complementarity_error": 1.2019803674601575e-09,
+        "reported_residuals": {
+          "eq_inf": 0.0,
+          "ineq_inf": 4.447129329026016e-09,
+          "stat_inf": 6.919377671764638e-10,
+          "gap": 1.8962465819782892e-08
+        }
+      },
+      "after": {
+        "status": "solved",
+        "iterations": 5,
+        "relative_objective_error": 1.298409009059661e-09,
+        "primal_error": 0.0,
+        "stationarity_error": 2.306458888673171e-10,
+        "dual_sign_error": 0.0,
+        "complementarity_error": 1.2019803674601575e-09,
+        "reported_residuals": {
+          "eq_inf": 0.0,
+          "ineq_inf": 4.447129329026016e-09,
+          "stat_inf": 6.919377671764638e-10,
+          "gap": 1.8962465819782892e-08
+        }
+      }
+    },
+    {
+      "model": "qjh.mps",
+      "backend": "osqp",
+      "before": {
+        "status": "solved",
+        "iterations": 56,
+        "relative_objective_error": 9.987566329528906e-14,
+        "primal_error": 0.0,
+        "stationarity_error": 4.071179157683069e-17,
+        "dual_sign_error": 0.0,
+        "complementarity_error": 1.4608197692436271e-18,
+        "reported_residuals": {
+          "pri_inf": 0.0,
+          "dua_inf": 1.1102230246251565e-16
+        }
+      },
+      "after": {
+        "status": "solved",
+        "iterations": 56,
+        "relative_objective_error": 9.987566329528906e-14,
+        "primal_error": 0.0,
+        "stationarity_error": 4.071179157683069e-17,
+        "dual_sign_error": 0.0,
+        "complementarity_error": 1.4608197692436271e-18,
+        "reported_residuals": {
+          "pri_inf": 0.0,
+          "dua_inf": 1.1102230246251565e-16
+        }
+      }
+    }
+  ],
+  "subsets": {
+    "nonzero_hessian_public_qps": {
+      "before_passed": 5,
+      "after_passed": 6,
+      "total": 6
+    },
+    "zero_hessian_public_lp_stress": {
+      "passed": 0,
+      "total": 6
+    }
+  },
+  "changes": [
+    "After exhausting a positive ADMM iteration budget, attempt the existing optional active-set polishing in original problem units",
+    "Promote to solved only when polishing accepts a finite improved primal-dual pair satisfying the unchanged original KKT thresholds",
+    "Preserve disabled polishing, zero budgets, rejected candidates, and ADMM iteration accounting",
+    "Add original-data QP MPS benchmark including Hessian/off-diagonal conversion, equality/range/bound conversion, dual mapping, maximization, and objective offsets"
+  ],
+  "validation": {
+    "python_tests": 5680,
+    "native_tests": 23,
+    "osqp_asan_ubsan": "passed",
+    "sanitizer_flags": "-std=c++20 -O1 -DNDEBUG -fsanitize=address,undefined -fno-omit-frame-pointer -I. -I/usr/include/eigen3",
+    "focused_qp_tests": 326,
+    "qp_mps_tests": 13
+  },
+  "limitations": [
+    "AFIRO, ADLITTLE and ISRAEL fail the independent QP-backend stress gates; failures are retained in records",
+    "OSQP's global relative residual stopping thresholds can permit AFIRO row errors larger than the per-bound benchmark gate",
+    "PIQP reaches max_iter on AFIRO and numerical_error on ADLITTLE/ISRAEL at the recorded budgets",
+    "This patch does not implement general PIQP scaling or repair all zero-Hessian cases",
+    "Terminal polishing adds one optional active-set solve; iteration count continues to count ADMM updates",
+    "Timings are single observations; no controlled performance or state-of-the-art claim"
+  ],
+  "baseline_header_sha256": "8ce10dd27faa295203208c55f4f773c189c53edd80daa46b44645a0cf7a8bb30",
+  "implementation_patch": "--- before/qp/osqp.h\n+++ after/qp/osqp.h\n@@ -1022,7 +1022,16 @@\n \n         // ---- Max iters reached: map back and finalize\n         out.iters = cfg.max_iter;\n-        return map_finalize_and_return(\"max_iter_reached\");\n+        map_finalize_and_return(\"max_iter_reached\");\n+        // ADMM can identify the correct active set before its residuals meet\n+        // the stopping tolerances. A final active-set solve may still recover\n+        // an accurate solution within the same ADMM budget. try_polish accepts\n+        // only a finite primal-dual pair meeting the original KKT thresholds.\n+        if (cfg.polish && cfg.max_iter>0 && out.status==\"max_iter_reached\") {\n+            try_polish(out,P,q,A,l,u);\n+            if (out.x_polish) out.status=\"solved\";\n+        }\n+        return finalize(out,P,A,q);\n     }\n \n    private:\n",
+  "source_sha256": {
+    "qp/osqp.h": "14d54a4640cf47ef954ccaff7acbb244ef2a4ee1a52ec55031ba6ec0e10063e9",
+    "qp/piqp.h": "f607716ca3eb63a79d583a69aca1230ccb3f6b826925e20d04e5538b89961c80",
+    "qp/ruiz.h": "8abde5803cc24765e71d8311e31c2d4e1a82fd76c2bf99276702a3e885d6539c",
+    "python/osqp_ext.cpp": "65c129e5098560b5bb535d621f221c80adde8d41e111e8a75d819473af73e3ad",
+    "examples/benchmark_qp_mps.py": "06158e595858d470684313f52217a35a38b643f9af83295a234bdf0dc0c31aea",
+    "python/test_solvers/test_qp_accuracy.py": "5d0e5ffe381b304010f0fa8973002792a2f635dca83b7ad88cc2b61be236f5e4",
+    "python/test_solvers/test_qp_mps_benchmark.py": "635e58adb7964c040c8e60a634f335c0507776326140c3e57d3d8ad27f3e717e",
+    "tests/test_osqp_numerics.cpp": "773e30030e4f4ad1e4d86b7f5702c1d189656fdfddeabd65d64b2dbd62f2343b"
+  }
+}

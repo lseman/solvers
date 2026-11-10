@@ -2,6 +2,7 @@
 #include "qp/osqp.h"
 
 #include <nanobind/stl/optional.h>
+#include <nanobind/eigen/sparse.h>
 
 namespace nb = nanobind;
 
@@ -81,7 +82,25 @@ NB_MODULE(osqp, m) {
                const Eigen::Ref<const sosqp::Vec>& u) {
                 return result_to_dict(solver.solve(to_spmat(P), q, to_spmat(A), l, u));
             },
+            nb::arg("P"), nb::arg("q"), nb::arg("A"), nb::arg("l"), nb::arg("u"))
+        .def(
+            "solve",
+            [](sosqp::sparse_osqp_solver& solver, const sosqp::SpMat& P,
+               const sosqp::Vec& q, const sosqp::SpMat& A,
+               const sosqp::Vec& l, const sosqp::Vec& u) {
+                return result_to_dict(solver.solve(P, q, A, l, u));
+            },
             nb::arg("P"), nb::arg("q"), nb::arg("A"), nb::arg("l"), nb::arg("u"));
+
+    m.def(
+        "solve",
+        [](const sosqp::SpMat& P, const sosqp::Vec& q, const sosqp::SpMat& A,
+           const sosqp::Vec& l, const sosqp::Vec& u, const sosqp::Settings& settings) {
+            sosqp::sparse_osqp_solver solver(settings);
+            return result_to_dict(solver.solve(P, q, A, l, u));
+        },
+        nb::arg("P"), nb::arg("q"), nb::arg("A"), nb::arg("l"), nb::arg("u"),
+        nb::arg("settings") = sosqp::Settings{});
 
     m.def(
         "solve",

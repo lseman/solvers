@@ -39,6 +39,10 @@ All implementations emphasize numerical stability, cache-friendly memory layout,
   - SIMD-accelerated solves (AVX-512, AVX2, SSE2)
   - Permutation support via orderings (e.g., AMD)
   - Iterative refinement for improved accuracy
+    - Residuals accumulate in wider precision; corrections are accepted only
+      when the residual infinity norm decreases
+    - Python `qdldl.solve(A, b, refine_steps=2)` enables refinement by default;
+      use `refine_steps=0` for factorization and solve alone
   
 - **klu.h**: KLU-style sparse LU factorization for circuit simulation matrices
   - Block Triangular Form (BTF) decomposition for SPICE-like matrices
@@ -94,6 +98,11 @@ Include directly for linear system solvers:
 ```
 
 Requires: C++20 or later, Eigen 3.4+
+
+Compile solver code with IEEE floating-point semantics (for example, `-O3`
+on GCC/Clang or `/fp:precise` on MSVC). Avoid `-Ofast`, `-ffast-math`, and
+`/fp:fast`: infinite bounds and numerical failure checks depend on correct
+NaN and infinity handling, including when using the header-only solvers.
 
 ### Example: KLU Sparse LU Factorization
 

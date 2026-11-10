@@ -43,6 +43,25 @@ template < typename Scalar = double, typename Index = int32_t > struct SparseCSC
     }
 };
 
+// Validate storage before algorithms index through user-provided CSC arrays.
+// Empty default-constructed matrices and canonical Ap={0} are both valid.
+template <typename Scalar, typename Index>
+void validate_csc_structure(const SparseCSC<Scalar, Index>& A) {
+    if (A.n < 0) throw std::invalid_argument("linsys: negative CSC dimension");
+    if (A.n == 0 && A.Ap.empty() && A.Ai.empty() && A.Ax.empty()) return;
+    if (A.Ap.size() != static_cast<size_t>(A.n) + 1 || A.Ap.front() != 0)
+        throw std::invalid_argument("linsys: invalid CSC column pointers");
+    if (A.Ap.back() < 0 || static_cast<size_t>(A.Ap.back()) != A.Ai.size() ||
+        A.Ai.size() != A.Ax.size())
+        throw std::invalid_argument("linsys: CSC value/index sizes do not match");
+    for (size_t j = 1; j < A.Ap.size(); ++j)
+        if (A.Ap[j] < A.Ap[j - 1])
+            throw std::invalid_argument("linsys: CSC column pointers must be monotone");
+    for (Index row : A.Ai)
+        if (row < 0 || row >= A.n)
+            throw std::invalid_argument("linsys: CSC row index out of range");
+}
+
 // ---------------------------------------------------------------------------
 // finalize_upper_inplace — enforce upper-triangular CSC invariant
 // ---------------------------------------------------------------------------

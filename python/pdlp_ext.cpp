@@ -61,18 +61,6 @@ nb::tuple solve_py(const Vec& c, const SpMatCsc& G, const Vec& h, const SpMatCsc
                    int ruiz_iterations, double pock_chambolle_alpha, double eps_tol,
                    double eps_primal_infeasible, double eps_dual_infeasible, bool verbose,
                    const std::string& device) {
-    if (G.rows() != h.size() || A.rows() != b.size()) {
-        throw std::invalid_argument("pdlp: G/h or A/b row mismatch");
-    }
-    if (G.cols() != c.size() || A.cols() != c.size() || l.size() != c.size() ||
-        u.size() != c.size()) {
-        throw std::invalid_argument("pdlp: G.cols, A.cols, l, u must match c.size");
-    }
-    if (std::isinf(iteration_limit) && std::isinf(time_sec_limit)) {
-        throw std::invalid_argument(
-            "pdlp: at least one of iteration_limit or time_sec_limit must be finite");
-    }
-
     Settings s;
     s.iteration_limit = iteration_limit;
     s.time_sec_limit = time_sec_limit;

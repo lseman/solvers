@@ -28,6 +28,10 @@ struct IPMSolution {
     std::vector< double > duals;
     double objective = std::numeric_limits< double >::quiet_NaN();
     std::string status;
+    int iterations = 0;
+    std::vector<double> x_cert, y_cert;
+    uint64_t linear_fallbacks = 0, linear_fallback_solves = 0;
+    double max_linear_error = 0.;
 };
 
 Eigen::VectorXd default_sense(int rows) {
@@ -56,6 +60,8 @@ Eigen::VectorXd parse_sense(nb::object sense, int rows) {
                 sense_vec(i) = 1.0;
             } else if (tokens[i] == ">=" || tokens[i] == ">") {
                 sense_vec(i) = -1.0;
+            } else if (tokens[i] != "<=" && tokens[i] != "<") {
+                throw std::invalid_argument("ipm: unknown constraint sense");
             }
         }
         return sense_vec;
@@ -78,13 +84,11 @@ IPMSolution solve_ipm(const Eigen::SparseMatrix< double >& A, const Eigen::Vecto
     ip_solver solver;
     solver.solve(A, b, c, lb, ub, parsed_sense, tol);
 
-    IPMSolution out{solver.getPrimals(), solver.getDuals(), solver.getObjective(), "ipm"};
-    if (std::isfinite(out.objective)) {
-        return out;
-    }
-
-    out.status = "ipm_nonfinite";
-    return out;
+    return IPMSolution{solver.getPrimals(), solver.getDuals(), solver.getObjective(),
+                       solver.getStatus(), solver.getIterations(), solver.getUnboundednessRay(),
+                       solver.getPrimalInfeasibilityCertificate(),
+                       solver.getLinearFallbacks(), solver.getLinearFallbackSolves(),
+                       solver.getMaxLinearError()};
 }
 
 IPMSolution solve_ipm_dense(const Eigen::MatrixXd& A, const Eigen::VectorXd& b,
@@ -110,11 +114,18 @@ NB_MODULE(ipm_solver, m) {
         .def_prop_ro("primals", [](const IPMSolution& self) { return self.primals; })
         .def_prop_ro("duals", [](const IPMSolution& self) { return self.duals; })
         .def_prop_ro("status", [](const IPMSolution& self) { return self.status; })
+        .def_ro("linear_fallbacks", &IPMSolution::linear_fallbacks)
+        .def_ro("linear_fallback_solves", &IPMSolution::linear_fallback_solves)
+        .def_ro("max_linear_error", &IPMSolution::max_linear_error)
+        .def_prop_ro("iterations", [](const IPMSolution& self) { return self.iterations; })
+        .def_prop_ro("x_cert", [](const IPMSolution& self) { return self.x_cert; })
+        .def_prop_ro("y_cert", [](const IPMSolution& self) { return self.y_cert; })
         .def_prop_ro("obj", [](const IPMSolution& self) { return self.objective; })
         .def_prop_ro("objective", [](const IPMSolution& self) { return self.objective; });
 
     nb::class_< ip_solver >(m, "ip_solver")
         .def(nb::init<>())
+        .def_rw("max_iter", &ip_solver::max_iter)
         .def(
             "set_solver_type",
             [](ip_solver& self, SparseSolver::SolverType type) { self.ls.setSolverType(type); },
@@ -131,11 +142,11 @@ NB_MODULE(ipm_solver, m) {
                 Eigen::SparseMatrix< double > sparse_A = A.sparseView();
                 Eigen::VectorXd parsed_sense = parse_sense(std::move(sense), A.rows());
                 self.solve(sparse_A, b, c, lb, ub, parsed_sense, tol);
-                IPMSolution out{self.getPrimals(), self.getDuals(), self.getObjective(), "ipm"};
-                if (std::isfinite(out.objective))
-                    return out;
-                out.status = "ipm_nonfinite";
-                return out;
+                return IPMSolution{self.getPrimals(), self.getDuals(), self.getObjective(),
+                                   self.getStatus(), self.getIterations(), self.getUnboundednessRay(),
+                                   self.getPrimalInfeasibilityCertificate(),
+                       self.getLinearFallbacks(), self.getLinearFallbackSolves(),
+                       self.getMaxLinearError()};
             },
             nb::arg("A"), nb::arg("b"), nb::arg("c"), nb::arg("lb"), nb::arg("ub"),
             nb::arg("sense") = nb::none(), nb::arg("tol") = 1e-8,
@@ -147,11 +158,11 @@ NB_MODULE(ipm_solver, m) {
                nb::object sense, double tol) {
                 Eigen::VectorXd parsed_sense = parse_sense(std::move(sense), A.rows());
                 self.solve(A, b, c, lb, ub, parsed_sense, tol);
-                IPMSolution out{self.getPrimals(), self.getDuals(), self.getObjective(), "ipm"};
-                if (std::isfinite(out.objective))
-                    return out;
-                out.status = "ipm_nonfinite";
-                return out;
+                return IPMSolution{self.getPrimals(), self.getDuals(), self.getObjective(),
+                                   self.getStatus(), self.getIterations(), self.getUnboundednessRay(),
+                                   self.getPrimalInfeasibilityCertificate(),
+                       self.getLinearFallbacks(), self.getLinearFallbackSolves(),
+                       self.getMaxLinearError()};
             },
             nb::arg("A"), nb::arg("b"), nb::arg("c"), nb::arg("lb"), nb::arg("ub"),
             nb::arg("sense") = nb::none(), nb::arg("tol") = 1e-8,

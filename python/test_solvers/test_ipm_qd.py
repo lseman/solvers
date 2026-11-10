@@ -237,3 +237,112 @@ class TestIPMQDLDLTPattern:
 
         # Different RHS → different solutions
         assert not np.allclose(x1, x2)
+
+
+@pytest.mark.skipif(not HAS_IPM_QD, reason="ipm_qd module not available")
+@pytest.mark.parametrize("m,n", [(0, 3), (2, 0), (0, 0)])
+def test_diagonal_augmented_system_with_empty_block(m, n):
+    solver = IPMQDLDLT()
+    solver.analyze(sparse.csc_matrix((m, n)))
+    theta = np.arange(1.0, n + 1)
+    regP = np.full(n, 0.25)
+    regD = np.arange(1.0, m + 1)
+    rhs = np.arange(1.0, n + m + 1)
+    solver.factorize(theta, regP, regD)
+    assert solver.num_neg() == n
+    assert solver.num_pos() == m
+    assert solver.num_zero() == 0
+    diagonal = np.concatenate((-(theta + regP), regD))
+    expected = rhs / diagonal
+    np.testing.assert_allclose(solver.solve(rhs), expected, rtol=1e-14, atol=0)
+    refined, _ = solver.solve_refine(rhs, theta, regP, regD)
+    np.testing.assert_allclose(refined, expected, rtol=1e-14, atol=0)
+
+
+@pytest.mark.skipif(not HAS_IPM_QD, reason="ipm_qd module not available")
+def test_augmented_system_dimensions_and_state():
+    solver = IPMQDLDLT()
+    A = sparse.csc_matrix([[1.0, 2.0]])
+    solver.analyze(A)
+    with pytest.raises(RuntimeError, match="factorize"):
+        solver.solve(np.ones(3))
+    for theta, regP, regD in [
+        (np.ones(1), np.ones(2), np.ones(1)),
+        (np.ones(2), np.ones(1), np.ones(1)),
+        (np.ones(2), np.ones(2), np.ones(2)),
+    ]:
+        with pytest.raises(ValueError, match="size"):
+            solver.factorize(theta, regP, regD)
+    solver.factorize(np.ones(2), np.ones(2), np.ones(1))
+    with pytest.raises(ValueError, match="rhs size"):
+        solver.solve(np.ones(2))
+    with pytest.raises(ValueError, match="size"):
+        solver.solve_refine(np.ones(3), np.ones(1), np.ones(2), np.ones(1))
+    # Same dimensions but different data must invalidate the numeric factors.
+    solver.analyze(3 * A)
+    with pytest.raises(RuntimeError, match="factorize"):
+        solver.solve(np.ones(3))
+    solver.factorize(np.ones(2), np.ones(2), np.ones(1))
+    K = np.block([[-2 * np.eye(2), (3 * A).toarray().T],
+                  [(3 * A).toarray(), np.eye(1)]])
+    solution = solver.solve(np.ones(3))
+    np.testing.assert_allclose(K @ solution, np.ones(3), atol=1e-13, rtol=0)
+    solver.analyze(sparse.csc_matrix((0, 0)))
+    solver.factorize(np.empty(0), np.empty(0), np.empty(0))
+    assert solver.solve(np.empty(0)).size == 0
+    assert solver.num_pos() == solver.num_neg() == solver.num_zero() == 0
+
+
+def _componentwise_error(matrix, rhs, x):
+    wide = np.longdouble
+    matrix, rhs, x = matrix.astype(wide), rhs.astype(wide), x.astype(wide)
+    residual = rhs - matrix @ x
+    denominator = abs(rhs) + abs(matrix) @ abs(x)
+    ratios = np.divide(abs(residual), denominator, out=np.zeros_like(residual),
+                       where=denominator != 0)
+    ratios[(denominator == 0) & (residual != 0)] = np.inf
+    return np.max(ratios, initial=0)
+
+
+@pytest.mark.skipif(not HAS_IPM_QD, reason="ipm_qd module not available")
+@pytest.mark.parametrize("seed", range(10))
+def test_componentwise_refinement_with_disparate_solution_scales(seed):
+    rng = np.random.default_rng(seed)
+    n, m = 5, 3
+    A = rng.normal(size=(m, n)) * 10.0 ** rng.uniform(-30, 30, (m, n))
+    A[:, -1] = 0  # independent variable must not mask errors in other rows
+    theta = 10.0 ** rng.uniform(-30, 30, n)
+    theta[-1] = 1
+    regP = np.zeros(n)
+    regD = 10.0 ** rng.uniform(-30, 30, m)
+    K = np.block([[-np.diag(theta), A.T], [A, np.diag(regD)]])
+    expected = rng.normal(size=n + m)
+    expected[n - 1] = 1e60
+    rhs = K @ expected
+    solver = IPMQDLDLT()
+    solver.analyze(sparse.csc_matrix(A))
+    solver.factorize(theta, regP, regD)
+    original = solver.solve(rhs)
+    refined, iterations = solver.solve_refine(rhs, theta, regP, regD)
+    before = _componentwise_error(K, rhs, original)
+    after = _componentwise_error(K, rhs, refined)
+    assert np.isfinite(refined).all()
+    # Dense oracle and sparse residual accumulation use different orders;
+    # allow only their wide-precision summation error.
+    assert after <= before + 64 * np.finfo(np.longdouble).eps
+    if seed == 1:
+        assert before > 1e-4
+        assert iterations > 0
+        assert after < before / 1000
+        assert after < 1e-12
+
+
+@pytest.mark.skipif(not HAS_IPM_QD, reason="ipm_qd module not available")
+def test_refinement_zero_rhs():
+    solver = IPMQDLDLT()
+    solver.analyze(sparse.csc_matrix([[1.0, 2.0]]))
+    theta, regP, regD = np.ones(2), np.zeros(2), np.ones(1)
+    solver.factorize(theta, regP, regD)
+    x, iterations = solver.solve_refine(np.zeros(3), theta, regP, regD)
+    np.testing.assert_array_equal(x, np.zeros(3))
+    assert iterations == 0

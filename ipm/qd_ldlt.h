@@ -6,28 +6,21 @@
  *   [ -(Θ⁻¹ + R_p)   Aᵀ ] [Δx] = [r₇]
  *   [      A          R_d] [Δy]   [r₁]
  *
- * Key improvements over standard SimplicialLDLT (per Zanetti & Gondzio, 2025):
- *
- *   1. BK pivoting with static pivoting within supernodes — preserves sparsity
- *      pattern while ensuring numerical stability
- *
- *   2. Regularisation applied AFTER pivot computation — static reg (1e-10 to
- *      1e-12) is added only when a pivot is too small, not at matrix formation
- *      time. This avoids cancellation for large diagonal entries.
- *
- *   3. Iterative refinement with component-wise backward error estimation
- *      (per [10] in the paper) — improves accuracy for ill-conditioned IPM
- *      matrices without requiring high-precision arithmetic.
- *
- *   4. Quasi-definite aware inertia tracking — the (1,1) block should be
- *      negative definite, (2,2) positive definite. The BK solver naturally
- *      preserves the correct inertia due to quasi-definiteness.
+ * Implementation:
+ *   - Bunch-Kaufman 1x1/2x2 pivots use a dense symmetric working matrix.
+ *     Sparse pivot supports restrict Schur updates; final L is stored in CSC.
+ *   - The supplied primal/dual regularization vectors enter the assembled
+ *     matrix before factorization.
+ *   - Componentwise iterative refinement accumulates residuals and denominators
+ *     in long double and accepts only reductions in backward error.
+ *   - The factorization reports the inertia of its computed pivot blocks.
+ *     The working storage remains quadratic in the augmented-system size.
  *
  * Usage in IPM:
  *   QDLDLT solver;
  *   solver.analyzePattern(A);                  // once (sparsity invariant)
- *   solver.factorize(theta, regP, regD, negCount); // each IPM iteration
- *   auto [x, niters] = solver.solveWithRefinement(r7, r1, theta, regP, regD);
+ *   solver.factorize(theta, regP, regD);       // each IPM iteration
+ *   auto [x, niters] = solver.solveWithRefinement(rhs, theta, regP, regD);
  */
 
 #pragma once
@@ -40,6 +33,7 @@
 #include <Eigen/Dense>
 #include <Eigen/Sparse>
 #include <limits>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 #include "../linear_system/common/sparse_csc.h"
@@ -50,7 +44,7 @@ namespace ipm {
 
 using QDReal = double;
 using QDIndex = int32_t;
-static const QDReal QD_STATIC_REG = 1e-11; // Static regularisation per paper §4.5
+static const QDReal QD_STATIC_REG = 1e-11; // Legacy setting; factorize uses regP/regD.
 static const int QD_MAX_REFINEMENT = 2;    // Max refinement iterations
 static const QDReal QD_REFINEMENT_TOL = 1e-10;
 
@@ -75,6 +69,7 @@ class QDLDLT {
      * Called once before the IPM loop (sparsity pattern is invariant).
      */
     void analyzePattern(const Eigen::SparseMatrix< double, Eigen::ColMajor, int >& A) {
+        m_factorized = false;
         m_A = A;
         m_n = A.cols();
         m_m = A.rows();
@@ -93,8 +88,13 @@ class QDLDLT {
      */
     void factorize(const std::vector< QDReal >& theta, const std::vector< QDReal >& regP,
                    const std::vector< QDReal >& regD) {
-        if (m_n == 0 || m_m == 0)
+        m_factorized = false;
+        validateDiagonalSizes(theta, regP, regD);
+        if (m_n + m_m == 0) {
+            m_bk = ldlt::BunchKaufmanLDLT();
+            m_factorized = true;
             return;
+        }
 
         int N = m_n + m_m;
 
@@ -182,13 +182,18 @@ class QDLDLT {
 
         // Factorize with BK solver
         m_bk = ldlt::BunchKaufmanLDLT(csc);
+        m_factorized = m_bk.factors().factorized;
     }
 
     /**
      * Solve without refinement (fast, less accurate).
      */
     std::vector< QDReal > solve(const std::vector< QDReal >& rhs) const {
-        if (m_n == 0)
+        if (rhs.size() != static_cast<size_t>(m_n + m_m))
+            throw std::invalid_argument("QDLDLT: rhs size must equal n + m");
+        if (!m_factorized)
+            throw std::runtime_error("QDLDLT: factorize must succeed after analyzePattern");
+        if (m_n + m_m == 0)
             return {};
         return m_bk.solve(rhs);
     }
@@ -198,7 +203,8 @@ class QDLDLT {
      *
      * Uses component-wise backward error estimation:
      *   |r|_i / (|A||x| + |rhs|)_i
-     * with small denominators replaced by (|A||x| + ||x||_∞ |A|e)_i
+     * computed with long-double residual and denominator accumulation.
+     * Corrections are accepted only when this backward error decreases.
      *
      * @return pair: (refined solution, # refinement iterations performed)
      */
@@ -206,28 +212,29 @@ class QDLDLT {
     solveWithRefinement(const std::vector< QDReal >& rhs, const std::vector< QDReal >& theta,
                         const std::vector< QDReal >& regP,
                         const std::vector< QDReal >& regD) const {
+        validateDiagonalSizes(theta, regP, regD);
         auto x = solve(rhs);
         int niters = 0;
 
-        for (int iter = 0; iter < QD_MAX_REFINEMENT; iter++) {
-            // Compute residual: r = rhs - A x
-            std::vector< QDReal > r = rhs;
-            applyAugmentedMatVec(x, r, theta, regP, regD, true);
-
-            // Estimate component-wise backward error
-            QDReal max_err = computeBackwardError(r, x, theta, regP, regD);
-
-            if (max_err < QD_REFINEMENT_TOL)
-                break;
-
-            // Solve for correction
-            auto dx = solve(r);
-
-            // Update solution
-            for (QDIndex i = 0; i < static_cast< QDIndex >(x.size()); i++) {
-                x[static_cast< size_t >(i)] += dx[static_cast< size_t >(i)];
+        std::vector<QDReal> residual(rhs.size()), candidate_residual(rhs.size());
+        long double error = residualAndBackwardError(rhs, x, theta, regP, regD, residual);
+        for (int iter = 0; iter < QD_MAX_REFINEMENT &&
+             std::isfinite(error) && error >= QD_REFINEMENT_TOL; ++iter) {
+            auto correction = solve(residual);
+            auto candidate = x;
+            bool finite = true;
+            for (size_t i = 0; i < x.size(); ++i) {
+                candidate[i] += correction[i];
+                finite = finite && std::isfinite(candidate[i]);
             }
-            niters = iter + 1;
+            if (!finite) break;
+            const long double next_error = residualAndBackwardError(
+                rhs, candidate, theta, regP, regD, candidate_residual);
+            if (!(next_error < error)) break;
+            x.swap(candidate);
+            residual.swap(candidate_residual);
+            error = next_error;
+            ++niters;
         }
 
         return {std::move(x), niters};
@@ -254,6 +261,7 @@ class QDLDLT {
     }
 
     void setRegularisation(QDReal reg) {
+        // Retained for source compatibility; matrix shifts are supplied to factorize.
         m_staticReg = reg;
     }
 
@@ -264,6 +272,16 @@ class QDLDLT {
     Eigen::SparseMatrix< double, Eigen::ColMajor, int > m_A;
     ldlt::BunchKaufmanLDLT m_bk;
     QDReal m_staticReg = QD_STATIC_REG;
+    bool m_factorized = false;
+
+    void validateDiagonalSizes(const std::vector<QDReal>& theta,
+                               const std::vector<QDReal>& regP,
+                               const std::vector<QDReal>& regD) const {
+        if (theta.size() != static_cast<size_t>(m_n) ||
+            regP.size() != static_cast<size_t>(m_n) ||
+            regD.size() != static_cast<size_t>(m_m))
+            throw std::invalid_argument("QDLDLT: theta/regP must have size n and regD size m");
+    }
 
     /** Build augmented system sparsity pattern. */
     void buildAugmentedPattern() {
@@ -272,83 +290,49 @@ class QDLDLT {
         // Diagonal blocks are full (n+n diagonal entries), off-diagonal = A
     }
 
-    /** Apply augmented system matrix to vector: out = -out + A*x */
-    void applyAugmentedMatVec(const std::vector< QDReal >& x, std::vector< QDReal >& out,
-                              const std::vector< QDReal >& theta, const std::vector< QDReal >& regP,
-                              const std::vector< QDReal >& regD, bool subtract) const {
-        int N = m_n + m_m;
-        if (static_cast< int >(x.size()) != N)
-            return;
-        if (static_cast< int >(out.size()) != N)
-            return;
-
-        // (1,1) block: -(theta + regP) * x[0..n-1]
-        for (int i = 0; i < m_n; i++) {
-            QDReal val = -(theta[static_cast< size_t >(i)] + regP[static_cast< size_t >(i)]);
-            out[static_cast< size_t >(i)] -=
-                subtract ? val * x[static_cast< size_t >(i)] : val * x[static_cast< size_t >(i)];
+    // Compute r = rhs - K*x and max_i |r_i| / (|rhs| + |K||x|)_i.
+    // A global ||x|| estimate can hide a bad row when an unrelated component
+    // of x is much larger. Accumulate each row's actual products instead.
+    long double residualAndBackwardError(const std::vector<QDReal>& rhs,
+                                         const std::vector<QDReal>& x,
+                                         const std::vector<QDReal>& theta,
+                                         const std::vector<QDReal>& regP,
+                                         const std::vector<QDReal>& regD,
+                                         std::vector<QDReal>& residual) const {
+        const size_t N = rhs.size();
+        std::vector<long double> r(N), denominator(N);
+        for (size_t i = 0; i < N; ++i) {
+            r[i] = rhs[i];
+            denominator[i] = std::abs(static_cast<long double>(rhs[i]));
         }
-
-        // (2,2) block: regD * x[n..n+m-1]
-        for (int i = 0; i < m_m; i++) {
-            out[static_cast< size_t >(m_n + i)] -=
-                subtract ? regD[static_cast< size_t >(i)] * x[static_cast< size_t >(m_n + i)] : 0;
-        }
-
-        // Off-diagonal: A^T * x[n:] for first block, A * x[0:n] for second
-        for (int j = 0; j < m_A.cols(); j++) {
-            for (Eigen::SparseMatrix< double, Eigen::ColMajor, int >::InnerIterator it(m_A, j); it;
-                 ++it) {
-                // A(i,j)=v: A^T(j,i) at aug row j, A(i,j) at aug row n+i
-                if (subtract) {
-                    out[static_cast< size_t >(it.col())] -=
-                        it.value() * x[static_cast< size_t >(m_n + it.row())]; // A^T * y
-                    out[static_cast< size_t >(m_n + it.row())] -=
-                        it.value() * x[static_cast< size_t >(it.col())]; // A * x
-                }
+        auto accumulate = [&](size_t row, size_t col, long double value) {
+            const long double product = value * static_cast<long double>(x[col]);
+            r[row] -= product;
+            denominator[row] += std::abs(product);
+        };
+        for (int i = 0; i < m_n; ++i)
+            accumulate(i, i, -(theta[i] + regP[i]));
+        for (int i = 0; i < m_m; ++i)
+            accumulate(m_n + i, m_n + i, regD[i]);
+        for (int j = 0; j < m_A.cols(); ++j) {
+            for (Eigen::SparseMatrix<double>::InnerIterator it(m_A, j); it; ++it) {
+                accumulate(it.col(), m_n + it.row(), it.value());
+                accumulate(m_n + it.row(), it.col(), it.value());
             }
         }
+        long double error = 0;
+        for (size_t i = 0; i < N; ++i) {
+            if (!std::isfinite(r[i]) || !std::isfinite(denominator[i]))
+                return std::numeric_limits<long double>::infinity();
+            const long double row_error = denominator[i] == 0 ?
+                (r[i] == 0 ? 0 : std::numeric_limits<long double>::infinity()) :
+                std::abs(r[i]) / denominator[i];
+            error = std::max(error, row_error);
+            residual[i] = static_cast<QDReal>(r[i]);
+        }
+        return error;
     }
 
-    /** Compute component-wise backward error per paper [10]. */
-    QDReal computeBackwardError(const std::vector< QDReal >& r, const std::vector< QDReal >& x,
-                                const std::vector< QDReal >& theta,
-                                const std::vector< QDReal >& regP,
-                                const std::vector< QDReal >& regD) const {
-        QDReal max_err = 0;
-        QDReal x_inf = 0;
-        for (QDIndex i = 0; i < static_cast< QDIndex >(x.size()); i++) {
-            x_inf = std::max(x_inf, std::abs(x[static_cast< size_t >(i)]));
-        }
-
-        // |A|e for each row (absolute row sums)
-        std::vector< QDReal > abs_row_sum(m_n + m_m, 0);
-        for (int i = 0; i < m_n; i++) {
-            abs_row_sum[static_cast< size_t >(i)] =
-                theta[static_cast< size_t >(i)] + regP[static_cast< size_t >(i)];
-        }
-        for (int i = 0; i < m_m; i++) {
-            abs_row_sum[static_cast< size_t >(m_n + i)] = regD[static_cast< size_t >(i)];
-        }
-        for (int j = 0; j < m_A.cols(); j++) {
-            for (Eigen::SparseMatrix< double, Eigen::ColMajor, int >::InnerIterator it(m_A, j); it;
-                 ++it) {
-                // A^T(j,i) at aug row j, A(i,j) at aug row n+i
-                abs_row_sum[static_cast< size_t >(it.col())] += std::abs(it.value());
-                abs_row_sum[static_cast< size_t >(m_n + it.row())] += std::abs(it.value());
-            }
-        }
-
-        for (QDIndex i = 0; i < static_cast< QDIndex >(r.size()); i++) {
-            QDReal denom = abs_row_sum[static_cast< size_t >(i)] *
-                           (x_inf + std::abs(x[static_cast< size_t >(i)]));
-            if (denom < 1e-300)
-                denom = 1e-300;
-            max_err = std::max(max_err, std::abs(r[static_cast< size_t >(i)]) / denom);
-        }
-
-        return max_err;
-    }
 };
 
 } // namespace ipm

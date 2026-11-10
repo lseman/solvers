@@ -20,6 +20,7 @@
 #include <bit>
 #include <cassert>
 #include <concepts>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <numeric>
@@ -721,45 +722,62 @@ inline void sym_spmv_upper(const linsys::SparseCSC< FloatT, IntT >& A, const Flo
     }
 }
 
-// Enhanced iterative refinement
+// Iterative refinement with wider residual accumulation and a monotone
+// residual safeguard. A correction that stagnates or worsens the residual
+// is discarded, preserving the best iterate encountered.
 template < std::floating_point FloatT, std::signed_integral IntT >
 inline void refine(const linsys::SparseCSC< FloatT, IntT >& A, const LDLFactors< FloatT, IntT >& F,
                    FloatT* x, const FloatT* b, int iters = 2,
                    const Ordering< IntT >* ord = nullptr) {
     const IntT n = A.n;
-    if (n <= 0)
+    if (n <= 0 || iters <= 0)
         return;
 
-    std::vector< FloatT > r(static_cast< size_t >(n));
-    std::vector< FloatT > t(static_cast< size_t >(n));
+    using Wide = std::conditional_t<(sizeof(FloatT) < sizeof(double)), double, long double>;
+    const size_t size = static_cast<size_t>(n);
+    std::vector<Wide> accumulator(size);
+    std::vector<FloatT> residual(size), correction(size), candidate(size);
 
-    for (int it = 0; it < iters; ++it) {
-        // Compute residual: r = b - A*x
-        sym_spmv_upper(A, x, r.data());
-
-        if constexpr (std::is_same_v< FloatT, double >) {
-            detail::simd_vector_sub(r.data(), b, r.data(), static_cast< size_t >(n));
-        } else {
-            for (IntT i = 0; i < n; ++i) {
-                r[static_cast< size_t >(i)] =
-                    b[static_cast< size_t >(i)] - r[static_cast< size_t >(i)];
+    auto residual_norm = [&](const FloatT* iterate) {
+        for (size_t i = 0; i < size; ++i)
+            accumulator[i] = static_cast<Wide>(b[i]);
+        for (IntT j = 0; j < n; ++j) {
+            const size_t column = static_cast<size_t>(j);
+            for (IntT p = A.Ap[column]; p < A.Ap[column + 1]; ++p) {
+                const size_t row = static_cast<size_t>(A.Ai[static_cast<size_t>(p)]);
+                const Wide value = static_cast<Wide>(A.Ax[static_cast<size_t>(p)]);
+                accumulator[row] -= value * static_cast<Wide>(iterate[column]);
+                if (row != column)
+                    accumulator[column] -= value * static_cast<Wide>(iterate[row]);
             }
         }
-
-        // Solve for correction
-        std::copy(r.begin(), r.end(), t.begin());
-        if (ord) {
-            solve_with_ordering(F, *ord, t.data());
-        } else {
-            solve(F, t.data());
+        Wide norm = 0;
+        for (size_t i = 0; i < size; ++i) {
+            if (!std::isfinite(accumulator[i]))
+                return std::numeric_limits<Wide>::infinity();
+            norm = std::max(norm, std::abs(accumulator[i]));
+            residual[i] = static_cast<FloatT>(accumulator[i]);
         }
+        return norm;
+    };
 
-        // Apply correction
-        if constexpr (std::is_same_v< FloatT, double >) {
-            detail::simd_vector_add(x, x, t.data(), static_cast< size_t >(n));
-        } else {
-            detail::qd_par_for_n(static_cast< size_t >(n), [&](size_t i) { x[i] += t[i]; });
+    Wide best_norm = residual_norm(x);
+    if (!std::isfinite(best_norm)) return;
+    for (int it = 0; it < iters && best_norm > 0; ++it) {
+        correction = residual;
+        if (ord)
+            solve_with_ordering(F, *ord, correction.data());
+        else
+            solve(F, correction.data());
+
+        for (size_t i = 0; i < size; ++i) {
+            candidate[i] = x[i] + correction[i];
+            if (!std::isfinite(candidate[i])) return;
         }
+        const Wide next_norm = residual_norm(candidate.data());
+        if (!(next_norm < best_norm)) break;
+        std::copy(candidate.begin(), candidate.end(), x);
+        best_norm = next_norm;
     }
 }
 

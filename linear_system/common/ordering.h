@@ -94,8 +94,11 @@ amd_ordering(int32_t n, const std::vector< std::pair< int32_t, int32_t > >& edge
     csr.indices = std::move(row_indices);
 
     AMDReorderingArray amd_orderer;
-    auto perm = amd_orderer.amd_order(csr, true); // symmetrize
-    return perm;
+    const auto new_to_old = amd_orderer.amd_order(csr, true); // symmetrize
+    std::vector<int32_t> old_to_new(static_cast<size_t>(n));
+    for(int32_t position=0;position<n;++position)
+        old_to_new[static_cast<size_t>(new_to_old[static_cast<size_t>(position)])]=position;
+    return old_to_new;
 }
 
 } // namespace linsys

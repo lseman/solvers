@@ -95,7 +95,7 @@ struct SupernodalFactor {
 
     // Metadata
     Int perturbed_pivots = 0;
-    double min_abs_pivot = 0.0;
+    double min_abs_pivot = 0.0; // minimum before regularization; zero for empty input
     bool factorized = false;
 
     enum Info { Success = 0, NumericalIssue = 1, NotInitialized = 2 };
@@ -124,26 +124,22 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
     }
 
     void reset() {
-        m_size = 0;
-        m_factors.n = 0;
-        m_factors.Lp.clear();
-        m_factors.Li.clear();
-        m_factors.Lx.clear();
-        m_factors.D.clear();
-        m_factors.supernode_ranges.clear();
-        m_factors.etree.clear();
-        m_factors.perm.clear();
-        m_factors.iperm.clear();
-        m_ordering.perm.clear();
-        m_ordering.iperm.clear();
-        m_ordering.n = 0;
-        m_info = SupernodalFactor::NotInitialized;
-        m_numPerturbedPivots = 0;
-        m_minAbsPivot = RealScalar(0);
+        clearFactorization();
         m_regularization = 1e-12;
+        m_useSupernodalFactorization = false;
+    }
+
+    // Forget factors and analysis while preserving numerical configuration.
+    void clearFactorization() {
         m_factorized = false;
         m_patternAnalyzed = false;
-        m_useSupernodalFactorization = false;
+        m_size = 0;
+        m_factors = SupernodalFactor{};
+        m_ordering = Ordering<Index>::identity(0);
+        m_analyzedAp.clear();
+        m_analyzedAi.clear();
+        m_info = SupernodalFactor::NotInitialized;
+        m_supernodal = false;
     }
 
     void compute(const MatrixType& a) {
@@ -151,10 +147,8 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
         factorize(a);
     }
 
+    // Reuse analysis for numeric updates, rebuilding on structural changes.
     void factorizeMatrix(const MatrixType& a) {
-        if (!m_patternAnalyzed || m_size != static_cast< Index >(a.n)) {
-            analyzePattern(a);
-        }
         factorize(a);
     }
 
@@ -176,7 +170,14 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
         if (static_cast< Index >(b.size()) != m_size) {
             throw std::invalid_argument("supernodal: rhs size mismatch");
         }
-        return solveImpl(b);
+        if (!std::all_of(b.begin(), b.end(), [](const Scalar& v) {
+                return std::isfinite(std::abs(v)); }))
+            throw std::invalid_argument("supernodal: rhs must be finite");
+        auto x = solveImpl(b);
+        if (!std::all_of(x.begin(), x.end(), [](const Scalar& v) {
+                return std::isfinite(std::abs(v)); }))
+            throw std::runtime_error("supernodal: nonfinite solution");
+        return x;
     }
 
     const SupernodalFactor& factors() const {
@@ -198,7 +199,7 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
         return m_factors.perturbed_pivots;
     }
     Scalar minAbsPivot() const {
-        return static_cast< Scalar >(m_minAbsPivot);
+        return static_cast<Scalar>(m_factors.min_abs_pivot);
     }
 
     void setRegularization(RealScalar eps) {
@@ -224,33 +225,31 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
   private:
     // ===== Dense LDLᵀ on a frontal matrix (used within supernodes) ==========
     // Factorizes F(0:npiv, 0:fsize) in-place. D_local gets diagonal.
-    // Returns number of perturbed pivots.
+    // Returns false on a singular pivot or nonfinite arithmetic.
 
-    static Int denseLDLT(DenseMatrix< Real >& F, Int fsize, Int npiv,
+    static bool denseLDLT(DenseMatrix< Real >& F, Int fsize, Int npiv,
                          std::vector< double >& D_local, int& numPerturbed, double& minAbsPivot,
                          double regularization) {
-        Int perturbed = 0;
-
+        std::vector<double> pivot_column(static_cast<size_t>(fsize));
         for (Int k = 0; k < npiv; ++k) {
             double d = F(k, k);
+            if (!std::isfinite(d)) return false;
+            minAbsPivot = std::min(minAbsPivot, std::abs(d));
 
             // Regularize near-zero pivots.
             if (std::abs(d) < regularization) {
                 d = (d < 0.0 ? -regularization : regularization);
-                ++perturbed;
+                ++numPerturbed;
             }
+            if (d == 0.0 || !std::isfinite(d)) return false;
             D_local[static_cast< size_t >(k)] = d;
 
-            double absd = std::abs(d);
-            if (minAbsPivot == 0.0 || absd < minAbsPivot) {
-                minAbsPivot = absd;
-            }
-
-            double dinv = 1.0 / d;
-
-            // Scale L column: F(i,k) *= dinv for i > k.
+            // Preserve the original column for the Schur update; direct
+            // division avoids an overflowing reciprocal for subnormal pivots.
             for (Int i = k + 1; i < fsize; ++i) {
-                F(i, k) *= dinv;
+                pivot_column[static_cast<size_t>(i)] = F(i, k);
+                F(i, k) /= d;
+                if (!std::isfinite(F(i, k))) return false;
             }
 
             // Rank-1 update: F(j,j:fsize) -= F(k,j) * F(k,k:fsize) for j > k.
@@ -258,29 +257,37 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
                 double ljk = F(j, k);
                 if (ljk == 0.0)
                     continue;
-                double dljk = ljk * d;
+                const double original_j = pivot_column[static_cast<size_t>(j)];
                 for (Int i = j; i < fsize; ++i) {
-                    F(i, j) -= F(i, k) * dljk;
+                    F(i, j) = std::fma(-F(i, k), original_j, F(i, j));
+                    if (!std::isfinite(F(i, j))) return false;
                 }
             }
         }
 
-        numPerturbed += perturbed;
-        return perturbed;
+        return true;
+    }
+
+    static void validateInput(const MatrixType& a) {
+        linsys::validate_csc_structure(a);
+        for (const auto& value : a.Ax)
+            if (!std::isfinite(std::abs(value)))
+                throw std::invalid_argument("supernodal: matrix entries must be finite");
     }
 
     // ===== Pattern analysis: compute ordering + supernodes ==================
 
     void analyzePattern(const MatrixType& a) {
-        if (a.n <= 0) {
-            m_info = SupernodalFactor::NotInitialized;
-            m_patternAnalyzed = false;
-            m_factorized = false;
+        clearFactorization();
+        validateInput(a);
+        m_analyzedAp = a.Ap;
+        m_analyzedAi = a.Ai;
+        if (a.n == 0) {
+            m_patternAnalyzed = true;
+            m_info = SupernodalFactor::Success;
+            m_factors.info_val = SupernodalFactor::Success;
             return;
         }
-        if (a.Ap.size() != static_cast< size_t >(a.n) + 1)
-            throw std::invalid_argument("supernodal: Ap size mismatch");
-
         m_size = static_cast< Index >(a.n);
 
         // Compute permutation: AMD if n > threshold, else natural.
@@ -297,7 +304,15 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
     // ===== Numeric factorization: supernodal or simplicial ==================
 
     void factorize(const MatrixType& a) {
-        if (!m_patternAnalyzed || m_size != static_cast< Index >(a.n)) {
+        m_factorized = false;
+        m_factors.factorized = false;
+        m_factors.perturbed_pivots = 0;
+        m_factors.min_abs_pivot = 0;
+        m_info = SupernodalFactor::NotInitialized;
+        m_factors.info_val = SupernodalFactor::NotInitialized;
+        validateInput(a);
+        if (!m_patternAnalyzed || m_size != a.n ||
+            m_analyzedAp != a.Ap || m_analyzedAi != a.Ai) {
             analyzePattern(a);
         }
         if (!m_patternAnalyzed)
@@ -324,7 +339,7 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
         m_factors.n = m_size;
         m_factors.D.assign(static_cast< size_t >(m_size), Scalar(0));
         m_factors.perturbed_pivots = 0;
-        m_factors.min_abs_pivot = RealScalar(0);
+        m_factors.min_abs_pivot = m_size ? std::numeric_limits<Scalar>::infinity() : Scalar(0);
         m_factors.factorized = false;
         m_factors.info_val = SupernodalFactor::Success;
 
@@ -484,68 +499,23 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
         m_factors.n = m_size;
         m_factors.D.assign(static_cast< size_t >(m_size), 0.0);
         m_factors.perturbed_pivots = 0;
-        m_factors.min_abs_pivot = 0.0;
+        m_factors.min_abs_pivot = m_size ? std::numeric_limits<double>::infinity() : 0.0;
         m_factors.factorized = false;
         m_factors.info_val = SupernodalFactor::Success;
 
-        // Build permutation arrays.
-        // m_factors.iperm[i] = original row that maps to permuted position i.
-        // So A_perm[i,j] = A_orig[iperm[i], iperm[j]].
-        std::vector< Int > p_inv(static_cast< size_t >(m_size));
-        const auto& iperm_idx = m_factors.iperm;
-        for (Int i = 0; i < m_size; ++i) {
-            p_inv[static_cast< size_t >(i)] = iperm_idx[static_cast< size_t >(i)];
-        }
-
-        // Build permuted CSC: A_perm = P * A * Pᵀ.
-        // We build A_perm directly in CSC format for efficient iteration.
-        std::vector< Int > permAp(static_cast< size_t >(m_size) + 1, 0);
-        std::vector< std::pair< Int, double > > perm_entries;
-        perm_entries.reserve(a.nnz());
-
-        // Count entries per permuted column.
-        for (Index j = 0; j < a.n; ++j) {
-            const Int pj = p_inv[static_cast< size_t >(j)];
-            for (Index p = a.Ap[static_cast< size_t >(j)]; p < a.Ap[static_cast< size_t >(j) + 1];
-                 ++p) {
-                const Int pi = p_inv[static_cast< size_t >(a.Ai[static_cast< size_t >(p)])];
-                permAp[static_cast< size_t >(pj) + 1]++;
-                perm_entries.emplace_back(pi,
-                                          static_cast< double >(a.Ax[static_cast< size_t >(p)]));
-            }
-        }
+        // Use the same canonical permuted lower matrix as the simplicial
+        // path. Each original symmetric entry is assembled exactly once.
+        const auto columns = buildPermutedLowerColumns(a);
+        std::vector<Int> permAp(static_cast<size_t>(m_size) + 1, 0);
+        std::vector<Int> permAi;
+        std::vector<double> permAx;
         for (Int j = 0; j < m_size; ++j) {
-            permAp[static_cast< size_t >(j) + 1] += permAp[static_cast< size_t >(j)];
-        }
-
-        std::vector< Int > permAi(static_cast< size_t >(a.nnz()));
-        std::vector< double > permAx(static_cast< size_t >(a.nnz()));
-        std::vector< Int > permPos(static_cast< size_t >(m_size), 0);
-
-        // Reset permAp for positioning.
-        for (Int j = 0; j < m_size; ++j) {
-            permAp[static_cast< size_t >(j + 1)] -= permAp[static_cast< size_t >(j)];
-        }
-
-        for (Index j = 0; j < a.n; ++j) {
-            const Int pj = p_inv[static_cast< size_t >(j)];
-            for (Index p = a.Ap[static_cast< size_t >(j)]; p < a.Ap[static_cast< size_t >(j) + 1];
-                 ++p) {
-                const Int pi = p_inv[static_cast< size_t >(a.Ai[static_cast< size_t >(p)])];
-                const double v = static_cast< double >(a.Ax[static_cast< size_t >(p)]);
-                const Int pos =
-                    permAp[static_cast< size_t >(pj)] + permPos[static_cast< size_t >(pj)]++;
-                permAi[static_cast< size_t >(pos)] = pi;
-                permAx[static_cast< size_t >(pos)] = v;
+            for (const auto& [row, value] : columns[static_cast<size_t>(j)]) {
+                permAi.push_back(row);
+                permAx.push_back(value);
             }
+            permAp[static_cast<size_t>(j) + 1] = static_cast<Int>(permAi.size());
         }
-
-        // Restore permAp as column pointers.
-        for (Int j = m_size - 1; j >= 0; --j) {
-            permAp[static_cast< size_t >(j + 1)] =
-                permAp[static_cast< size_t >(j)] + permPos[static_cast< size_t >(j)];
-        }
-        permAp[0] = 0;
 
         // Build supernode data from m_factors.supernode_ranges.
         const size_t ns = m_factors.supernode_ranges.size();
@@ -673,7 +643,7 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
                 for (Int p = permAp[static_cast< size_t >(pj)];
                      p < permAp[static_cast< size_t >(pj) + 1]; ++p) {
                     Int pi = permAi[static_cast< size_t >(p)];
-                    if (pi < col_lo || pi > col_hi)
+                    if (pi < col_lo)
                         continue;
                     Int li = globalToLocal[static_cast< size_t >(pi)];
                     Int lj = globalToLocal[static_cast< size_t >(pj)];
@@ -684,24 +654,11 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
                 }
             }
 
-            // Add diagonal entries for update rows.
-            for (Int u = 0; u < nupd; ++u) {
-                Int row = update_rows[static_cast< size_t >(u)];
-                // Look up diagonal entry in permuted CSC.
-                double diag_v = 0.0;
-                for (Int p = permAp[static_cast< size_t >(row)];
-                     p < permAp[static_cast< size_t >(row) + 1]; ++p) {
-                    if (permAi[static_cast< size_t >(p)] == row) {
-                        diag_v = permAx[static_cast< size_t >(p)];
-                        break;
-                    }
-                }
-                F(npiv + u, npiv + u) += diag_v;
-            }
+            // Original entries belong to the front owning their column.
+            // The update/update block starts at zero and contains only
+            // elimination contributions propagated from children.
 
-            // Accumulate children Schur complements into the update/update block.
-            // Child Schur is the result after Dense LDLT on the child supernode.
-            // Replace A_perm(update_rows, update_rows) with children's Schur complements.
+            // Accumulate child elimination contributions into this front.
             for (Int child : sn.children) {
                 const auto& childSchur = snodes[static_cast< size_t >(child)].schur;
                 const auto& cUpdates = snodes[static_cast< size_t >(child)].update_rows;
@@ -733,8 +690,12 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
 
             // ===== Dense LDLᵀ factorization of the frontal matrix =====
             std::vector< double > D_local(static_cast< size_t >(npiv));
-            denseLDLT(F, fsize, npiv, D_local, m_factors.perturbed_pivots, m_factors.min_abs_pivot,
-                      m_regularization);
+            if (!denseLDLT(F, fsize, npiv, D_local, m_factors.perturbed_pivots,
+                           m_factors.min_abs_pivot, m_regularization)) {
+                m_factors.info_val = SupernodalFactor::NumericalIssue;
+                m_info = SupernodalFactor::NumericalIssue;
+                return;
+            }
 
             // Store D values.
             for (Int k = 0; k < npiv; ++k) {
@@ -875,7 +836,7 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
         m_supernodal = false;
 
         // Build upper-triangular CSC in permuted space for supernode detection.
-        const auto& iperm_idx = m_factors.iperm;
+        const auto& old_to_new = m_factors.perm;
         std::vector< Index > ap(static_cast< size_t >(m_size) + 1, 0);
         std::vector< Index > ai;
         std::vector< double > ax;
@@ -888,8 +849,8 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
         for (Index j = 0; j < a.n; ++j) {
             for (Index p = a.Ap[static_cast< size_t >(j)]; p < a.Ap[static_cast< size_t >(j) + 1];
                  ++p) {
-                const Index i = iperm_idx[static_cast< size_t >(a.Ai[static_cast< size_t >(p)])];
-                const Index j2 = iperm_idx[static_cast< size_t >(j)];
+                const Index i = old_to_new[static_cast< size_t >(a.Ai[static_cast< size_t >(p)])];
+                const Index j2 = old_to_new[static_cast< size_t >(j)];
                 if (i < 0 || i >= m_size || j2 < 0 || j2 >= m_size)
                     continue;
 
@@ -976,7 +937,17 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
     using ColVec = std::vector< std::pair< Index, Scalar > >;
 
     std::vector< ColVec > buildPermutedLowerColumns(const MatrixType& a) const {
-        const auto& iperm = m_factors.iperm;
+        const auto& old_to_new = m_factors.perm;
+        bool use_upper = false;
+        for (Index j = 0; j < a.n && !use_upper; ++j) {
+            for (Index p = a.Ap[static_cast<size_t>(j)];
+                 p < a.Ap[static_cast<size_t>(j) + 1]; ++p) {
+                if (a.Ai[static_cast<size_t>(p)] < j) {
+                    use_upper = true;
+                    break;
+                }
+            }
+        }
 
         // Count entries per column for reserve.
         std::vector< size_t > colCounts(static_cast< size_t >(m_size), 0);
@@ -984,8 +955,10 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
             for (Index p = a.Ap[static_cast< size_t >(j)]; p < a.Ap[static_cast< size_t >(j) + 1];
                  ++p) {
                 Index old_r = a.Ai[static_cast< size_t >(p)];
-                Index nr = static_cast< Index >(iperm[static_cast< size_t >(old_r)]);
-                Index nc = static_cast< Index >(iperm[static_cast< size_t >(j)]);
+                if ((use_upper && old_r > j) || (!use_upper && old_r < j))
+                    continue;
+                Index nr = old_to_new[static_cast<size_t>(old_r)];
+                Index nc = old_to_new[static_cast<size_t>(j)];
                 if (nr >= nc) {
                     colCounts[static_cast< size_t >(nc)]++;
                 } else {
@@ -1003,14 +976,14 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
             for (Index p = a.Ap[static_cast< size_t >(j)]; p < a.Ap[static_cast< size_t >(j) + 1];
                  ++p) {
                 Index old_r = a.Ai[static_cast< size_t >(p)];
+                if ((use_upper && old_r > j) || (!use_upper && old_r < j))
+                    continue;
                 Scalar v = a.Ax[static_cast< size_t >(p)];
 
-                Index nr = static_cast< Index >(iperm[static_cast< size_t >(old_r)]);
-                Index nc = static_cast< Index >(iperm[static_cast< size_t >(j)]);
-
-                // Only process lower-triangular entries (nr >= nc).
+                Index nr = old_to_new[static_cast<size_t>(old_r)];
+                Index nc = old_to_new[static_cast<size_t>(j)];
                 if (nr < nc)
-                    continue;
+                    std::swap(nr, nc);
                 Acols[static_cast< size_t >(nc)].push_back({nr, v});
             }
         }
@@ -1053,14 +1026,11 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
 
     Scalar regularizedPivot(Scalar d) {
         double absd = std::abs(d);
-        if (m_minAbsPivot == 0.0 || absd < m_minAbsPivot) {
-            m_minAbsPivot = absd;
-        }
+        m_factors.min_abs_pivot = std::min(m_factors.min_abs_pivot, absd);
         if (absd >= m_regularization || m_regularization == 0.0) {
             return d;
         }
         m_factors.perturbed_pivots++;
-        m_numPerturbedPivots++;
         if (d < 0.0) {
             return Scalar(-m_regularization);
         }
@@ -1072,12 +1042,11 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
     Index m_size = 0;
     SupernodalFactor m_factors;
     Ordering< Index > m_ordering;
+    std::vector<Index> m_analyzedAp, m_analyzedAi;
     bool m_patternAnalyzed = false;
     bool m_factorized = false;
     Index m_info = SupernodalFactor::NotInitialized;
 
-    Index m_numPerturbedPivots = 0;
-    double m_minAbsPivot = 0.0;
     double m_regularization = 1e-12;
 
     bool m_supernodal = false;

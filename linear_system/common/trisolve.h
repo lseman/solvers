@@ -17,8 +17,10 @@
 #ifndef LINSYS_TRISOLVE_H
 #define LINSYS_TRISOLVE_H
 
+#include <cmath>
 #include <cstddef>
 #include <limits>
+#include <type_traits>
 
 #include "../ldlt/ldlt_simd.h"
 
@@ -57,8 +59,11 @@ inline void lsolve_unit(Index n, const Index* Lp, const Index* Li, const Scalar*
         } else {
             // ── Scalar path ──────────────────────────────────────────
             for (Index p = p0; p < p1; ++p) {
-                x[static_cast< size_t >(Li[static_cast< size_t >(p)])] -=
-                    Lx[static_cast< size_t >(p)] * xk;
+                auto& target = x[static_cast<size_t>(Li[static_cast<size_t>(p)])];
+                const Scalar value = Lx[static_cast<size_t>(p)];
+                const Scalar product = value * xk;
+                target = std::isfinite(product) ? target - product
+                                                : std::fma(-value, xk, target);
             }
         }
     }
@@ -74,6 +79,21 @@ inline void lsolve_unit(Index n, const Index* Lp, const Index* Li, const Scalar*
 /// Backward substitution, in place: x <- L^{-T} x.
 template < typename Scalar, typename Index >
 inline void ltsolve_unit(Index n, const Index* Lp, const Index* Li, const Scalar* Lx, Scalar* x) {
+    // Keep the fast path unchanged for ordinary data. If a dot product or
+    // partial subtraction overflows, recompute from the untouched RHS entry
+    // with wider intermediates before committing this column's solution.
+    auto finish = [&](Index k, Scalar acc) {
+        if (!std::isfinite(acc)) {
+            long double wide = x[static_cast<size_t>(k)];
+            for (Index p = Lp[static_cast<size_t>(k)];
+                 p < Lp[static_cast<size_t>(k) + 1]; ++p)
+                wide -= static_cast<long double>(Lx[static_cast<size_t>(p)]) *
+                        x[static_cast<size_t>(Li[static_cast<size_t>(p)])];
+            acc = static_cast<Scalar>(wide);
+        }
+        x[static_cast<size_t>(k)] = acc;
+    };
+
     // ── Scalar path (all types) ──────────────────────────────────────
     if constexpr (!std::is_same_v< Scalar, double > || !std::is_same_v< Index, int32_t > ||
                   LDLT_HAS_AVX512 == 0) {
@@ -84,7 +104,7 @@ inline void ltsolve_unit(Index n, const Index* Lp, const Index* Li, const Scalar
                 acc -= Lx[static_cast< size_t >(p)] *
                        x[static_cast< size_t >(Li[static_cast< size_t >(p)])];
             }
-            x[static_cast< size_t >(k)] = acc;
+            finish(k, acc);
         }
     } else {
         // ── AVX-512 gather-accelerated path ──────────────────────────
@@ -101,8 +121,8 @@ inline void ltsolve_unit(Index n, const Index* Lp, const Index* Li, const Scalar
             // Process 8 elements at a time via gather
             for (size_t i = 0; i + SN <= len; i += SN) {
                 // Gather 8 x-values from scattered positions
-                const __m512i vidx = _mm512_loadu_si512(
-                    reinterpret_cast< const __m512i* >(Li + static_cast< size_t >(p0 + i)));
+                const __m256i vidx = _mm256_loadu_si256(
+                    reinterpret_cast< const __m256i* >(Li + static_cast< size_t >(p0 + i)));
                 __m512d vgather = _mm512_i32gather_pd(vidx, x, 8);
 
                 // Load 8 Lx values (contiguous)
@@ -110,14 +130,7 @@ inline void ltsolve_unit(Index n, const Index* Lp, const Index* Li, const Scalar
 
                 // Dot product: sum(vLx * vgather)
                 __m512d vprod = _mm512_mul_pd(vLx, vgather);
-                // Horizontal reduce: add pairs -> quad -> scalar
-                __m512d vhi = _mm512_extractf64x4_pd(vprod, 1);
-                __m512d vlo = _mm512_extractf64x4_pd(vprod, 0);
-                __m512d vsum = _mm512_add_pd(vhi, vlo);
-                vhi = _mm512_shuffle_pd(vsum, vsum, 1); // [0,0,3,3] -> [3,3,3,3]
-                vsum = _mm512_add_pd(vsum, vhi);
-                vhi = _mm512_shuffle_pd(vsum, vsum, 2); // [0,0,0,0]
-                acc -= static_cast< double >(_mm512_cvtss_f32(vhi));
+                acc -= _mm512_reduce_add_pd(vprod);
             }
 
             // Scalar tail
@@ -126,7 +139,7 @@ inline void ltsolve_unit(Index n, const Index* Lp, const Index* Li, const Scalar
                        x[static_cast< size_t >(Li[static_cast< size_t >(p0 + i)])];
             }
 
-            x[static_cast< size_t >(k)] = static_cast< Scalar >(acc);
+            finish(k, static_cast<Scalar>(acc));
         }
 #else
         // Fallback: same scalar path as the outer branch
@@ -137,7 +150,7 @@ inline void ltsolve_unit(Index n, const Index* Lp, const Index* Li, const Scalar
                 acc -= Lx[static_cast< size_t >(p)] *
                        x[static_cast< size_t >(Li[static_cast< size_t >(p)])];
             }
-            x[static_cast< size_t >(k)] = acc;
+            finish(k, acc);
         }
 #endif
     }

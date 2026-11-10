@@ -22,7 +22,7 @@ inline SparseMatrix dense_to_sparse(const Eigen::Ref<const DenseMatrix>& dense) 
 }
 
 inline std::optional<SparseMatrix> optional_dense_to_sparse(
-    const std::optional<Eigen::Ref<const DenseMatrix>>& dense) {
+    const std::optional<DenseMatrix>& dense) {
     if (!dense) {
         return std::nullopt;
     }

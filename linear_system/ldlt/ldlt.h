@@ -6,7 +6,7 @@
  * external dependencies.
  *
  * API mirrors the Eigen version for drop-in replacement:
- *   SparseCSC<Scalar,Index>  — compressed sparse column (upper+diag)
+ *   SparseCSC<Scalar,Index>  — CSC with one triangle or full symmetric storage
  *   Ordering<int>            — perm/iperm
  *   SimplicialLDLT<Scalar,Index> — solver class
  *
@@ -57,7 +57,7 @@ template < typename Scalar = double, typename Index = int32_t > struct LDLFactor
     std::vector< Scalar > D;  // size n
     Index n = 0;
     Index perturbed_pivots = 0;
-    Scalar min_abs_pivot = Scalar{0};
+    Scalar min_abs_pivot = Scalar{0}; // minimum before regularization; zero for empty input
     bool factorized = false;
     enum Info { Success = 0, NumericalIssue = 1, NotInitialized = 2 };
     Info info_val = NotInitialized;
@@ -86,21 +86,22 @@ template < typename Scalar = double, typename Index = int32_t > class Simplicial
     }
 
     void reset() {
-        m_size = 0;
-        m_factors.Lp.clear();
-        m_factors.Li.clear();
-        m_factors.Lx.clear();
-        m_factors.D.clear();
-        m_ordering.perm.clear();
-        m_ordering.iperm.clear();
-        m_info = LDLFactors< Scalar, Index >::NotInitialized;
-        m_numPerturbedPivots = 0;
-        m_minAbsPivot = RealScalar(0);
+        clearFactorization();
         m_regularization = RealScalar(1e-12);
         m_shiftOffset = Scalar(0);
         m_shiftScale = Scalar(1);
+    }
+
+    // Forget factors and analysis while preserving numerical configuration.
+    void clearFactorization() {
         m_factorized = false;
         m_patternAnalyzed = false;
+        m_size = 0;
+        m_factors = LDLFactors< Scalar, Index >{};
+        m_ordering = Ordering<Index>::identity(0);
+        m_analyzedAp.clear();
+        m_analyzedAi.clear();
+        m_info = LDLFactors< Scalar, Index >::NotInitialized;
     }
 
     void compute(const MatrixType& a) {
@@ -108,10 +109,8 @@ template < typename Scalar = double, typename Index = int32_t > class Simplicial
         factorize(a);
     }
 
+    // Reuse analysis for numeric updates, rebuilding on structural changes.
     void factorizeMatrix(const MatrixType& a) {
-        if (!m_patternAnalyzed || m_size != static_cast< Index >(a.n)) {
-            analyzePattern(a);
-        }
         factorize(a);
     }
 
@@ -123,7 +122,14 @@ template < typename Scalar = double, typename Index = int32_t > class Simplicial
         if (static_cast< Index >(b.size()) != m_size) {
             throw std::invalid_argument("ldlt: rhs size mismatch");
         }
-        return solveImpl(b);
+        if (!std::all_of(b.begin(), b.end(), [](const Scalar& v) {
+                return std::isfinite(std::abs(v)); }))
+            throw std::invalid_argument("ldlt: rhs must be finite");
+        auto x = solveImpl(b);
+        if (!std::all_of(x.begin(), x.end(), [](const Scalar& v) {
+                return std::isfinite(std::abs(v)); }))
+            throw std::runtime_error("ldlt: nonfinite solution");
+        return x;
     }
 
     const LDLFactors< Scalar, Index >& factors() const {
@@ -142,10 +148,10 @@ template < typename Scalar = double, typename Index = int32_t > class Simplicial
         return static_cast< Index >(m_factors.Li.size());
     }
     Index perturbedPivots() const {
-        return m_numPerturbedPivots;
+        return m_factors.perturbed_pivots;
     }
     RealScalar minAbsPivot() const {
-        return m_minAbsPivot;
+        return static_cast<RealScalar>(m_factors.min_abs_pivot);
     }
 
     void setRegularization(RealScalar eps) {
@@ -162,18 +168,26 @@ template < typename Scalar = double, typename Index = int32_t > class Simplicial
     }
 
   private:
+    static void validateInput(const MatrixType& a) {
+        linsys::validate_csc_structure(a);
+        for (const auto& value : a.Ax)
+            if (!std::isfinite(std::abs(value)))
+                throw std::invalid_argument("ldlt: matrix entries must be finite");
+    }
+
     // ===== Pattern analysis: compute ordering =====
 
     void analyzePattern(const MatrixType& a) {
-        if (a.n <= 0) {
-            m_info = LDLFactors< Scalar, Index >::NotInitialized;
-            m_patternAnalyzed = false;
-            m_factorized = false;
+        clearFactorization();
+        validateInput(a);
+        m_analyzedAp = a.Ap;
+        m_analyzedAi = a.Ai;
+        if (a.n == 0) {
+            m_patternAnalyzed = true;
+            m_info = LDLFactors< Scalar, Index >::Success;
+            m_factors.info_val = LDLFactors< Scalar, Index >::Success;
             return;
         }
-        if (a.Ap.size() != static_cast< size_t >(a.n) + 1)
-            throw std::invalid_argument("ldlt: Ap size mismatch");
-
         m_size = static_cast< Index >(a.n);
 
         // Build symmetric adjacency edges (structural pattern).
@@ -206,7 +220,15 @@ template < typename Scalar = double, typename Index = int32_t > class Simplicial
     // ===== Numeric factorization: left-looking sparse LDL^T =
 
     void factorize(const MatrixType& a) {
-        if (!m_patternAnalyzed || m_size != static_cast< Index >(a.n)) {
+        m_factorized = false;
+        m_factors.factorized = false;
+        m_factors.perturbed_pivots = 0;
+        m_factors.min_abs_pivot = 0;
+        m_info = LDLFactors< Scalar, Index >::NotInitialized;
+        m_factors.info_val = LDLFactors< Scalar, Index >::NotInitialized;
+        validateInput(a);
+        if (!m_patternAnalyzed || m_size != a.n ||
+            m_analyzedAp != a.Ap || m_analyzedAi != a.Ai) {
             analyzePattern(a);
         }
         if (!m_patternAnalyzed)
@@ -219,7 +241,7 @@ template < typename Scalar = double, typename Index = int32_t > class Simplicial
         m_factors.n = m_size;
         m_factors.D.assign(static_cast< size_t >(m_size), Scalar(0));
         m_factors.perturbed_pivots = 0;
-        m_factors.min_abs_pivot = RealScalar(0);
+        m_factors.min_abs_pivot = m_size ? std::numeric_limits<Scalar>::infinity() : Scalar(0);
         m_factors.factorized = false;
         m_factors.info_val = LDLFactors< Scalar, Index >::Success;
 
@@ -371,17 +393,23 @@ template < typename Scalar = double, typename Index = int32_t > class Simplicial
 
         // Diagonal solve: D z = y (scale by 1/D, use SIMD if available).
         std::vector< Scalar > d_inv(static_cast< size_t >(m_size));
+        bool reciprocal_finite = true;
         for (Index k = 0; k < m_size; ++k) {
             d_inv[static_cast< size_t >(k)] = Scalar(1) / m_factors.D[static_cast< size_t >(k)];
+            reciprocal_finite = reciprocal_finite && std::isfinite(std::abs(d_inv[k]));
         }
-        // Use SIMD-accelerated scale if Scalar is double
-        if constexpr (std::is_same_v< Scalar, double >) {
-            simd_scale_array(reinterpret_cast< double* >(x.data()),
-                             reinterpret_cast< const double* >(d_inv.data()),
-                             static_cast< size_t >(m_size));
+        if (!reciprocal_finite) {
+            for (Index k = 0; k < m_size; ++k) x[k] /= m_factors.D[k];
         } else {
-            // Parallel scale for non-double types (e.g., float)
-            par_for_n(static_cast< size_t >(m_size), [&](std::size_t k) { x[k] *= d_inv[k]; });
+            // Use SIMD-accelerated scale if Scalar is double
+            if constexpr (std::is_same_v< Scalar, double >) {
+                simd_scale_array(reinterpret_cast< double* >(x.data()),
+                                 reinterpret_cast< const double* >(d_inv.data()),
+                                 static_cast< size_t >(m_size));
+            } else {
+                // Parallel scale for non-double types (e.g., float)
+                par_for_n(static_cast< size_t >(m_size), [&](std::size_t k) { x[k] *= d_inv[k]; });
+            }
         }
 
         // Backward solve: L^T x = z.
@@ -408,13 +436,11 @@ template < typename Scalar = double, typename Index = int32_t > class Simplicial
 
     Scalar regularizedPivot(Scalar d) {
         RealScalar absd = std::abs(d);
-        if (m_minAbsPivot == RealScalar(0) || absd < m_minAbsPivot) {
-            m_minAbsPivot = absd;
-        }
+        m_factors.min_abs_pivot = std::min(m_factors.min_abs_pivot, Scalar(absd));
         if (absd >= m_regularization || m_regularization == RealScalar(0)) {
             return d;
         }
-        m_numPerturbedPivots++;
+        m_factors.perturbed_pivots++;
         if (d < RealScalar(0)) {
             return Scalar(-m_regularization);
         }
@@ -430,7 +456,22 @@ template < typename Scalar = double, typename Index = int32_t > class Simplicial
     };
 
     std::vector< std::vector< ColVec > > buildPermutedLowerColumns(const MatrixType& a) const {
-        const auto& pinv = m_ordering.iperm;
+        const auto& old_to_new = m_ordering.perm;
+
+        // Use a single original triangle before applying the permutation.
+        // Full symmetric storage uses the upper triangle; lower-only storage
+        // is also accepted. Selecting a triangle after permutation loses
+        // entries when a triangular input changes orientation.
+        bool use_upper = false;
+        for (Index j = 0; j < a.n && !use_upper; ++j) {
+            for (Index p = a.Ap[static_cast<size_t>(j)];
+                 p < a.Ap[static_cast<size_t>(j) + 1]; ++p) {
+                if (a.Ai[static_cast<size_t>(p)] < j) {
+                    use_upper = true;
+                    break;
+                }
+            }
+        }
 
         // Count entries per column for reserve.
         std::vector< size_t > colCounts(static_cast< size_t >(m_size), 0);
@@ -438,8 +479,10 @@ template < typename Scalar = double, typename Index = int32_t > class Simplicial
             for (Index p = a.Ap[static_cast< size_t >(j)]; p < a.Ap[static_cast< size_t >(j) + 1];
                  ++p) {
                 Index old_r = a.Ai[static_cast< size_t >(p)];
-                Index nr = static_cast< Index >(pinv[static_cast< size_t >(old_r)]);
-                Index nc = static_cast< Index >(pinv[static_cast< size_t >(j)]);
+                if ((use_upper && old_r > j) || (!use_upper && old_r < j))
+                    continue;
+                Index nr = old_to_new[static_cast<size_t>(old_r)];
+                Index nc = old_to_new[static_cast<size_t>(j)];
                 if (nr >= nc) {
                     colCounts[static_cast< size_t >(nc)]++;
                 } else {
@@ -457,15 +500,14 @@ template < typename Scalar = double, typename Index = int32_t > class Simplicial
             for (Index p = a.Ap[static_cast< size_t >(j)]; p < a.Ap[static_cast< size_t >(j) + 1];
                  ++p) {
                 Index old_r = a.Ai[static_cast< size_t >(p)];
+                if ((use_upper && old_r > j) || (!use_upper && old_r < j))
+                    continue;
                 Scalar v = a.Ax[static_cast< size_t >(p)];
 
-                Index nr = static_cast< Index >(pinv[static_cast< size_t >(old_r)]);
-                Index nc = static_cast< Index >(pinv[static_cast< size_t >(j)]);
-
-                // Only process lower-triangular entries (nr >= nc) to avoid double-counting
-                // when both (i,j) and (j,i) are present in the CSC.
+                Index nr = old_to_new[static_cast<size_t>(old_r)];
+                Index nc = old_to_new[static_cast<size_t>(j)];
                 if (nr < nc)
-                    continue;
+                    std::swap(nr, nc);
                 Acols[static_cast< size_t >(nc)].push_back({nr, v});
             }
         }
@@ -505,12 +547,11 @@ template < typename Scalar = double, typename Index = int32_t > class Simplicial
     Index m_size = 0;
     LDLFactors< Scalar, Index > m_factors;
     Ordering< Index > m_ordering;
+    std::vector<Index> m_analyzedAp, m_analyzedAi;
     bool m_patternAnalyzed = false;
     bool m_factorized = false;
     Index m_info = LDLFactors< Scalar, Index >::NotInitialized;
 
-    Index m_numPerturbedPivots = 0;
-    RealScalar m_minAbsPivot = RealScalar(0);
     RealScalar m_regularization = RealScalar(1e-12);
     Scalar m_shiftOffset = Scalar(0);
     Scalar m_shiftScale = Scalar(1);
