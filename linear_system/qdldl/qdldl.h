@@ -43,6 +43,7 @@
 
 #include "../common/ordering.h"
 #include "../common/sparse_csc.h"
+#include "../common/trisolve.h"
 #include "../simd/qdldl_simd.h"
 
 namespace qdldl23 {
@@ -575,63 +576,12 @@ factorize_with_ordering(const linsys::SparseCSC< FloatT, IntT >& A, const Orderi
 // --------- Enhanced Solves with SIMD and prefetching ----------
 template < std::floating_point FloatT = double, std::signed_integral IntT = int32_t >
 inline void L_solve(const LDLFactors< FloatT, IntT >& F, FloatT* x) {
-    const IntT n = F.n;
-    for (IntT i = 0; i < n; ++i) {
-        const FloatT xi = x[static_cast< size_t >(i)];
-        const IntT p0 = F.Lp[static_cast< size_t >(i)];
-        const IntT p1 = F.Lp[static_cast< size_t >(i) + 1];
-
-        // Prefetch next iteration
-        if (i + 1 < n) {
-            const IntT next_p0 = F.Lp[static_cast< size_t >(i + 1)];
-            if (next_p0 < static_cast< IntT >(F.Li.size())) {
-                detail::prefetch_read(&F.Li[static_cast< size_t >(next_p0)]);
-                detail::prefetch_read(&F.Lx[static_cast< size_t >(next_p0)]);
-            }
-        }
-
-        const IntT col_len = p1 - p0;
-        if (col_len > 8 && std::is_same_v< FloatT, double >) {
-            detail::scatter_update(x, &F.Li[static_cast< size_t >(p0)],
-                                   &F.Lx[static_cast< size_t >(p0)], col_len, xi);
-        } else {
-            for (IntT p = p0; p < p1; ++p) {
-                const IntT idx = F.Li[static_cast< size_t >(p)];
-                if (idx >= 0 && idx < n) {
-                    x[static_cast< size_t >(idx)] -= F.Lx[static_cast< size_t >(p)] * xi;
-                }
-            }
-        }
-    }
+    linsys::lsolve_unit(F.n, F.Lp.data(), F.Li.data(), F.Lx.data(), x);
 }
 
 template < std::floating_point FloatT = double, std::signed_integral IntT = int32_t >
 inline void Lt_solve(const LDLFactors< FloatT, IntT >& F, FloatT* x) {
-    const IntT n = F.n;
-    for (IntT i = n - 1; i >= 0; --i) {
-        FloatT xi = x[static_cast< size_t >(i)];
-        const IntT p0 = F.Lp[static_cast< size_t >(i)];
-        const IntT p1 = F.Lp[static_cast< size_t >(i) + 1];
-
-        // Prefetch previous iteration
-        if (i > 0) {
-            const IntT prev_p0 = F.Lp[static_cast< size_t >(i - 1)];
-            if (prev_p0 < static_cast< IntT >(F.Li.size())) {
-                detail::prefetch_read(&F.Li[static_cast< size_t >(prev_p0)]);
-                detail::prefetch_read(&F.Lx[static_cast< size_t >(prev_p0)]);
-            }
-        }
-
-        for (IntT p = p0; p < p1; ++p) {
-            const IntT idx = F.Li[static_cast< size_t >(p)];
-            if (idx >= 0 && idx < n) {
-                xi -= F.Lx[static_cast< size_t >(p)] * x[static_cast< size_t >(idx)];
-            }
-        }
-        x[static_cast< size_t >(i)] = xi;
-        if (i == 0)
-            break;
-    }
+    linsys::ltsolve_unit(F.n, F.Lp.data(), F.Li.data(), F.Lx.data(), x);
 }
 
 template < std::floating_point FloatT = double, std::signed_integral IntT = int32_t >

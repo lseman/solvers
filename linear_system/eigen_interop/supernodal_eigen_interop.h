@@ -22,6 +22,7 @@
 #include <Eigen/Dense>
 #include <Eigen/Sparse>
 #include "../ldlt/supernodal_ldlt.h"
+#include "sparse_csc_eigen.h"
 
 namespace supernodal {
 
@@ -31,24 +32,7 @@ namespace supernodal {
 template < typename Scalar, typename Index >
 inline SparseCSC< Scalar, Index >
 eigen_to_csc(const Eigen::SparseMatrix< Scalar, Eigen::ColMajor, Index >& A) {
-    if (A.rows() != A.cols()) {
-        throw std::invalid_argument("supernodal: Matrix must be square");
-    }
-
-    Index n = static_cast< Index >(A.rows());
-    SparseCSC< Scalar, Index > csc;
-    csc.n = n;
-    csc.Ap.assign(A.outerIndexPtr(), A.outerIndexPtr() + n + 1);
-    for (auto& p : csc.Ap)
-        p = static_cast< Index >(p);
-
-    csc.Ai.assign(A.innerIndexPtr(), A.innerIndexPtr() + A.nonZeros());
-    for (auto& i : csc.Ai)
-        i = static_cast< Index >(i);
-
-    csc.Ax.assign(A.valuePtr(), A.valuePtr() + A.nonZeros());
-
-    return csc;
+    return linsys::from_eigen_sparse< Scalar, Index >(A);
 }
 
 /// Convert standalone SparseCSC to Eigen::SparseMatrix (column-major).

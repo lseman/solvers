@@ -151,7 +151,7 @@ inline std::vector< std::pair< Int, Int > > singleton_supernodes(Int n) {
 
 /// Solve A x = b using a factorized FrontalLDLT (P A P^T = L D L^T).
 inline std::vector< Real > solve(const FrontalLDLT& ldlt, const std::vector< Real >& b) {
-    if (!ldlt.symbolic)
+    if (!ldlt.factorized || !ldlt.symbolic)
         throw std::runtime_error("schur_frontal::solve: missing symbolic analysis");
     const Int n = ldlt.symbolic->size();
     if (static_cast< Int >(b.size()) != n)

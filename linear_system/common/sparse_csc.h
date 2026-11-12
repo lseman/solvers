@@ -11,13 +11,18 @@
 #define LINSYS_SPARSE_CSC_H
 
 #include <algorithm>
+#include <concepts>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 namespace linsys {
+
+enum class SymmetricStorage { AutoDetect, Upper, Lower, FullSymmetric };
 
 template < typename Scalar = double, typename Index = int32_t > struct SparseCSC {
     std::vector< Index > Ap;  // column pointers, size n+1
@@ -43,30 +48,41 @@ template < typename Scalar = double, typename Index = int32_t > struct SparseCSC
     }
 };
 
-// Validate storage before algorithms index through user-provided CSC arrays.
-// Empty default-constructed matrices and canonical Ap={0} are both valid.
-template <typename Scalar, typename Index>
-void validate_csc_structure(const SparseCSC<Scalar, Index>& A) {
-    if (A.n < 0) throw std::invalid_argument("linsys: negative CSC dimension");
-    if (A.n == 0 && A.Ap.empty() && A.Ai.empty() && A.Ax.empty()) return;
-    if (A.Ap.size() != static_cast<size_t>(A.n) + 1 || A.Ap.front() != 0)
-        throw std::invalid_argument("linsys: invalid CSC column pointers");
-    if (A.Ap.back() < 0 || static_cast<size_t>(A.Ap.back()) != A.Ai.size() ||
-        A.Ai.size() != A.Ax.size())
-        throw std::invalid_argument("linsys: CSC value/index sizes do not match");
-    for (size_t j = 1; j < A.Ap.size(); ++j)
-        if (A.Ap[j] < A.Ap[j - 1])
-            throw std::invalid_argument("linsys: CSC column pointers must be monotone");
-    for (Index row : A.Ai)
-        if (row < 0 || row >= A.n)
+/// Validate before any pointer/index traversal. Mutable containers must be
+/// revalidated at public entry points, even when originally constructed valid.
+template < typename Matrix > void validate_csc(const Matrix& a) {
+    using Index = typename std::remove_cvref_t< decltype(a.Ap) >::value_type;
+    static_assert(std::signed_integral< Index >, "CSC indices must be signed integers");
+    if (a.n == 0 && a.Ap.empty() && a.Ai.empty() && a.Ax.empty())
+        return;
+    if (a.n < 0 || a.Ap.size() != static_cast< size_t >(a.n) + 1 || a.Ap.front() != 0 ||
+        a.Ai.size() != a.Ax.size() ||
+        a.Ai.size() > static_cast< size_t >(std::numeric_limits< Index >::max()))
+        throw std::invalid_argument("linsys: invalid CSC dimensions or sizes");
+    for (Index j = 0; j < a.n; ++j) {
+        const Index begin = a.Ap[static_cast< size_t >(j)];
+        const Index end = a.Ap[static_cast< size_t >(j) + 1];
+        if (begin < 0 || begin > end || static_cast< size_t >(end) > a.Ai.size())
+            throw std::invalid_argument("linsys: invalid CSC column pointers");
+    }
+    if (static_cast< size_t >(a.Ap.back()) != a.Ai.size())
+        throw std::invalid_argument("linsys: CSC terminal pointer mismatch");
+    for (Index row : a.Ai)
+        if (row < 0 || row >= a.n)
             throw std::invalid_argument("linsys: CSC row index out of range");
+}
+
+// Compatibility name used by existing solver entry points.
+template < typename Scalar, typename Index >
+void validate_csc_structure(const SparseCSC< Scalar, Index >& a) {
+    validate_csc(a);
 }
 
 // ---------------------------------------------------------------------------
 // finalize_upper_inplace — enforce upper-triangular CSC invariant
 // ---------------------------------------------------------------------------
 // Coalesces duplicate entries in each column, checks that row indices
-// satisfy i >= j (upper triangular), and (by default) requires an explicit
+// satisfy i <= j (upper triangular), and (by default) requires an explicit
 // diagonal element in every column.
 //
 // Throws std::runtime_error on invariant violations.
@@ -74,6 +90,7 @@ void validate_csc_structure(const SparseCSC<Scalar, Index>& A) {
 template < typename Scalar, typename Index >
 void finalize_upper_inplace(SparseCSC< Scalar, Index >& A, bool require_diag = true) {
     using std::size_t;
+    validate_csc(A);
     const Index n = A.n;
     if (n == 0)
         return;
@@ -82,7 +99,6 @@ void finalize_upper_inplace(SparseCSC< Scalar, Index >& A, bool require_diag = t
         Index row;
         Scalar val;
     };
-    auto col_size = static_cast< size_t >(A.Ap[1] - A.Ap[0]);
     std::vector< Pair > col_workspace;
     col_workspace.reserve(std::max(size_t{64}, A.nnz() / static_cast< size_t >(n)));
 

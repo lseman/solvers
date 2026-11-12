@@ -56,11 +56,12 @@
 // ===== Supernode detection =================================================
 #include "../supernodes.h"
 
-#include "../common/dense_matrix.h"
 #include "../common/dense_bk.h"
+#include "../common/dense_matrix.h"
 #include "../common/ordering.h"
 #include "../common/sparse_csc.h"
 #include "../common/symbolic_ldlt.h"
+#include "../common/symmetric_csc.h"
 #include "../common/trisolve.h"
 #include "ldlt.h"
 
@@ -125,6 +126,8 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
   public:
     using MatrixType = SparseCSC< Scalar, Index >;
     using RealScalar = double;
+    static_assert(std::is_same_v< Scalar, double > && std::is_same_v< Index, int32_t >,
+                  "SupernodalLDLT currently supports double and int32_t only");
 
     struct RelaxationThreshold {
         Index max_columns;
@@ -137,7 +140,7 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
         IntranodalBunchKaufman,
         BunchKaufman
     };
-    enum class SymmetricStorage { AutoDetect, Upper, Lower, FullSymmetric };
+    using SymmetricStorage = linsys::SymmetricStorage;
 
     SupernodalLDLT() = default;
 
@@ -148,6 +151,7 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
     void reset() {
         m_size = 0;
         m_factors = SupernodalFactor{};
+        m_prepared = {};
         m_symbolic.reset();
         m_symbolic_builder = nullptr;
         m_ordering = Ordering< Index >{};
@@ -167,6 +171,7 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
 
     // Discard analysis and factors while retaining numerical/backend settings.
     void clearFactorization() {
+        m_prepared = {};
         m_size = 0;
         m_factors = SupernodalFactor{};
         m_symbolic.reset();
@@ -187,8 +192,10 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
     }
 
     void factorizeMatrix(const MatrixType& a) {
+        m_factors.factorized = false;
         validateMatrix(a);
-        const std::uint64_t hash = structuralHash(a);
+        const std::uint64_t hash =
+            m_prepared.matches(a) && m_symbolic ? m_symbolic->m_pattern_hash : structuralHash(a);
         if (!m_patternAnalyzed || m_size != static_cast< Index >(a.n) ||
             !m_symbolic || hash != m_symbolic->m_pattern_hash) {
             analyzePattern(a);
@@ -198,16 +205,30 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
 
     /// Refactorize values while requiring the sparsity pattern to be unchanged.
     void refactorizeSamePattern(const MatrixType& a) {
+        m_factors.factorized = false;
         validateMatrix(a);
-        if (!m_patternAnalyzed || m_size != static_cast< Index >(a.n) ||
-            !m_symbolic || structuralHash(a) != m_symbolic->m_pattern_hash) {
+        if (!m_patternAnalyzed || m_size != static_cast< Index >(a.n) || !m_symbolic ||
+            (!m_prepared.matches(a) && structuralHash(a) != m_symbolic->m_pattern_hash)) {
             throw std::invalid_argument("supernodal: refactorization pattern mismatch");
         }
         factorize(a);
     }
 
+    /// One workspace per concurrent caller. Reusing it avoids reallocating
+    /// panel/permutation scratch; factor inspection and factorization still
+    /// require exclusive access to this solver.
+    struct SolveWorkspace {
+        std::vector< double > panel;
+        std::vector< Scalar > permutation;
+    };
+
     /// Solve Ax = b given already computed factorization.
     std::vector< Scalar > solve(const std::vector< Scalar >& b) const {
+        SolveWorkspace scratch;
+        return solve(b, scratch);
+    }
+
+    std::vector< Scalar > solve(const std::vector< Scalar >& b, SolveWorkspace& scratch) const {
         if (!m_factors.factorized) {
             throw std::runtime_error("supernodal: solver is not factorized");
         }
@@ -218,7 +239,7 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
                 return std::isfinite(std::abs(v)); }))
             throw std::invalid_argument("supernodal: rhs must be finite");
         if (m_size == 0) return {};
-        auto result = solveImpl(b);
+        auto result = solveImpl(b, scratch);
         if (!std::all_of(result.begin(), result.end(), [](const Scalar& v) {
                 return std::isfinite(std::abs(v)); }))
             throw std::runtime_error("supernodal: nonfinite solution");
@@ -228,6 +249,12 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
     /// Solve AX=B for column-major B with `nrhs` right-hand sides.
     std::vector< Scalar > solveMultiple(const std::vector< Scalar >& rhs,
                                         Index nrhs) const {
+        SolveWorkspace scratch;
+        return solveMultiple(rhs, nrhs, scratch);
+    }
+
+    std::vector< Scalar > solveMultiple(const std::vector< Scalar >& rhs, Index nrhs,
+                                        SolveWorkspace& scratch) const {
         if (!m_factors.factorized)
             throw std::runtime_error("supernodal: solver is not factorized");
         if (nrhs < 0 ||
@@ -243,13 +270,13 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
             for (Index j = 0; j < nrhs; ++j) {
                 std::copy_n(rhs.data() + static_cast< size_t >(j) * m_size,
                             m_size, column.data());
-                const auto solution = solveImpl(column);
+                const auto solution = solveImpl(column, scratch);
                 std::copy(solution.begin(), solution.end(),
                           result.begin() + static_cast< size_t >(j) * m_size);
             }
             return result;
         }
-        return solveMultipleSupernodal(rhs, nrhs);
+        return solveMultipleSupernodal(rhs, nrhs, scratch);
     }
 
     const SupernodalFactor& factors() const {
@@ -333,6 +360,9 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
 
     void setSymmetricStorage(SymmetricStorage storage) {
         m_inputStorage = storage;
+        m_prepared = {};
+        m_patternAnalyzed = false;
+        m_factors.factorized = false;
     }
 
     void setRelaxationThresholds(std::vector< RelaxationThreshold > thresholds) {
@@ -387,6 +417,7 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
     void setSymbolic(std::shared_ptr< const SymbolicLDLT > symbolic) {
         if (!symbolic || symbolic->m_n <= 0)
             throw std::invalid_argument("supernodal: invalid symbolic analysis");
+        m_prepared = {};
         m_symbolic = std::move(symbolic);
         m_size = static_cast< Index >(m_symbolic->m_n);
         m_ordering = Ordering< Index >::from_perm(
@@ -410,13 +441,6 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
     }
 
   private:
-    struct NumericEntry {
-        Int col;
-        Int row;
-        double value;
-        int8_t source_triangle;
-    };
-
     static std::vector< RelaxationThreshold > defaultRelaxation() {
         return {{Index{4}, 1.0},
                 {Index{16}, 0.8},
@@ -595,34 +619,11 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
     // ===== Pattern analysis: compute ordering + supernodes ==================
 
     void validateMatrix(const MatrixType& a) {
-        // Invalidate old factors before validation can throw.
         m_factors.factorized = false;
-        if (a.n == 0 && a.Ap.empty() && a.Ai.empty() && a.Ax.empty()) return;
-        for (const auto& value : a.Ax)
-            if (!std::isfinite(std::abs(value)))
+        linsys::validate_csc(a);
+        for (Scalar value : a.Ax)
+            if (!std::isfinite(value))
                 throw std::invalid_argument("supernodal: matrix entries must be finite");
-        if (a.n < 0)
-            throw std::invalid_argument("supernodal: matrix dimension must be nonnegative");
-        if (a.Ap.size() != static_cast< size_t >(a.n) + 1)
-            throw std::invalid_argument("supernodal: Ap size mismatch");
-        if (a.Ap.empty() || a.Ap.front() != Index{0})
-            throw std::invalid_argument("supernodal: Ap must start at zero");
-        if (a.Ai.size() != a.Ax.size())
-            throw std::invalid_argument("supernodal: Ai/Ax size mismatch");
-
-        for (Index col = 0; col < a.n; ++col) {
-            const Index begin = a.Ap[static_cast< size_t >(col)];
-            const Index end = a.Ap[static_cast< size_t >(col) + 1];
-            if (begin < 0 || begin > end || static_cast< size_t >(end) > a.Ai.size())
-                throw std::invalid_argument("supernodal: invalid CSC column pointers");
-            for (Index p = begin; p < end; ++p) {
-                const Index row = a.Ai[static_cast< size_t >(p)];
-                if (row < 0 || row >= a.n)
-                    throw std::invalid_argument("supernodal: row index out of range");
-            }
-        }
-        if (static_cast< size_t >(a.Ap.back()) != a.Ai.size())
-            throw std::invalid_argument("supernodal: Ap.back() must equal Ai/Ax size");
     }
 
     void analyzePattern(const MatrixType& a) {
@@ -667,6 +668,11 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
         if (!m_patternAnalyzed || m_size == 0)
             return;
 
+        m_factors.factorized = false;
+        if (!m_prepared.matches(a))
+            m_prepared.prepare(a, m_symbolic->m_perm, resolveStorage(a));
+        else
+            m_prepared.updateValues(a);
         m_factors.pivoted = false;
         m_factors.intranodal_pivoted =
             m_pivotPolicy == PivotPolicy::IntranodalBunchKaufman;
@@ -712,14 +718,13 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
     void factorizeFullBunchKaufman(const MatrixType& a) {
         DenseMatrix< Real > front(static_cast< Int >(m_size),
                                   static_cast< Int >(m_size));
+        linsys::PreparedSymmetricCSC< Scalar, Index > original;
+        original.prepare(a, {}, resolveStorage(a));
+        const auto& canonical = original.matrix();
         for (Index j = 0; j < m_size; ++j) {
-            for (Index p = a.Ap[static_cast< size_t >(j)];
-                 p < a.Ap[static_cast< size_t >(j + 1)]; ++p) {
-                const Index i = a.Ai[static_cast< size_t >(p)];
-                const Real value =
-                    static_cast< Real >(a.Ax[static_cast< size_t >(p)]);
-                front(static_cast< Int >(i), static_cast< Int >(j)) = value;
-                front(static_cast< Int >(j), static_cast< Int >(i)) = value;
+            for (Index p = canonical.Ap[j]; p < canonical.Ap[j + 1]; ++p) {
+                const Index i = canonical.Ai[p];
+                front(i, j) = front(j, i) = canonical.Ax[p];
             }
         }
 
@@ -853,107 +858,10 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
             }
         }
 
-        // perm[old] = new, so it maps input coordinates directly
-        // into A_perm.
-        const auto& perm_idx = m_symbolic->m_perm;
-        const SymmetricStorage storage = resolveStorage(a);
-
-        // Build a canonical lower-triangular A_perm = P A P^T. Averaging
-        // mirrored entries accepts upper-only, lower-only, or full symmetric
-        // input without double counting a full representation.
-        auto& entries = m_numericEntries;
-        entries.clear();
-        entries.reserve(a.nnz());
-        for (Index j = 0; j < a.n; ++j) {
-            const Int pj = perm_idx[static_cast< size_t >(j)];
-            for (Index p = a.Ap[static_cast< size_t >(j)]; p < a.Ap[static_cast< size_t >(j) + 1];
-                 ++p) {
-                const Int pi = perm_idx[static_cast< size_t >(a.Ai[static_cast< size_t >(p)])];
-                const Index original_row = a.Ai[static_cast< size_t >(p)];
-                const int8_t source_triangle =
-                    original_row < j ? int8_t{-1}
-                                     : (original_row > j ? int8_t{1} : int8_t{0});
-                if (storage == SymmetricStorage::Upper && source_triangle > 0)
-                    throw std::invalid_argument(
-                        "supernodal: lower entry supplied for upper storage");
-                if (storage == SymmetricStorage::Lower && source_triangle < 0)
-                    throw std::invalid_argument(
-                        "supernodal: upper entry supplied for lower storage");
-                entries.push_back(
-                    {std::min(pi, pj), std::max(pi, pj),
-                     static_cast< double >(a.Ax[static_cast< size_t >(p)]),
-                     source_triangle});
-            }
-        }
-        std::sort(entries.begin(), entries.end(), [](const auto& lhs, const auto& rhs) {
-            return std::pair{lhs.col, lhs.row} < std::pair{rhs.col, rhs.row};
-        });
-        auto& canonical = m_canonicalEntries;
-        canonical.clear();
-        canonical.reserve(entries.size());
-        for (size_t pos = 0; pos < entries.size();) {
-            size_t end = pos + 1;
-            double diagonal_sum = 0.0;
-            double upper_sum = 0.0;
-            double lower_sum = 0.0;
-            size_t upper_count = 0;
-            size_t lower_count = 0;
-            auto accumulate = [&](const NumericEntry& entry) {
-                if (entry.source_triangle < 0) {
-                    upper_sum += entry.value;
-                    ++upper_count;
-                } else if (entry.source_triangle > 0) {
-                    lower_sum += entry.value;
-                    ++lower_count;
-                } else {
-                    diagonal_sum += entry.value;
-                }
-            };
-            accumulate(entries[pos]);
-            while (end < entries.size() && entries[end].col == entries[pos].col &&
-                   entries[end].row == entries[pos].row) {
-                accumulate(entries[end]);
-                ++end;
-            }
-            double value = diagonal_sum;
-            if (entries[pos].row != entries[pos].col) {
-                if (storage == SymmetricStorage::FullSymmetric) {
-                    if (upper_count == 0 || lower_count == 0)
-                        throw std::invalid_argument(
-                            "supernodal: full symmetric storage is missing a mirror");
-                    const double scale =
-                        std::max({1.0, std::abs(upper_sum), std::abs(lower_sum)});
-                    if (std::abs(upper_sum - lower_sum) >
-                        32.0 * std::numeric_limits< double >::epsilon() * scale)
-                        throw std::invalid_argument(
-                            "supernodal: mirrored entries have inconsistent sums");
-                    value = 0.5 * (upper_sum + lower_sum);
-                } else {
-                    value = storage == SymmetricStorage::Upper ? upper_sum
-                                                               : lower_sum;
-                }
-            }
-            canonical.push_back(
-                {entries[pos].col, entries[pos].row, value, int8_t{0}});
-            pos = end;
-        }
-
-        auto& permAp = m_permutedAp;
-        permAp.assign(static_cast< size_t >(m_size) + 1, Int{0});
-        for (const auto& entry : canonical)
-            ++permAp[static_cast< size_t >(entry.col) + 1];
-        for (Int j = 0; j < m_size; ++j) {
-            permAp[static_cast< size_t >(j) + 1] += permAp[static_cast< size_t >(j)];
-        }
-
-        auto& permAi = m_permutedAi;
-        auto& permAx = m_permutedAx;
-        permAi.resize(canonical.size());
-        permAx.resize(canonical.size());
-        for (size_t pos = 0; pos < canonical.size(); ++pos) {
-            permAi[pos] = canonical[pos].row;
-            permAx[pos] = canonical[pos].value;
-        }
+        const auto& canonical = m_prepared.matrix();
+        const auto& permAp = canonical.Ap;
+        const auto& permAi = canonical.Ai;
+        const auto& permAx = canonical.Ax;
 
         const size_t ns = m_symbolic->m_supernode_ranges.size();
         const size_t panel_storage =
@@ -1246,7 +1154,7 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
 
     // ===== Solve: forward + diagonal + backward + un-permute ==============
 
-    std::vector< Scalar > solveImpl(const std::vector< Scalar >& b) const {
+    std::vector< Scalar > solveImpl(const std::vector< Scalar >& b, SolveWorkspace& scratch) const {
         if (m_factors.pivoted)
             return solveFullBunchKaufman(b);
         if (m_symbolic->m_backend == SymbolicLDLT::Backend::Simplicial)
@@ -1273,28 +1181,26 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
             const double* panel = m_factors.panel_values.data() +
                                   m_symbolic->m_panel_value_ptr[si];
             if (m_factors.intranodal_pivoted)
-                permuteIntranodalRhs(x, lo, width, Int{1});
+                permuteIntranodalRhs(x, lo, width, Int{1}, scratch);
 #if defined(LINSYS_HAS_BLAS)
             if constexpr (std::is_same_v< Scalar, double >) {
                 cblas_dtrsv(CblasColMajor, CblasLower, CblasNoTrans, CblasUnit,
                             width, panel, rows, x.data() + lo, 1);
                 const Int update_count = rows - width;
-                m_solveWorkspace.resize(static_cast< size_t >(update_count));
+                scratch.panel.resize(static_cast< size_t >(update_count));
                 for (Int i = 0; i < update_count; ++i) {
                     const Int global = m_symbolic->m_supernode_rows[
                         static_cast< size_t >(row_begin + width + i)];
-                    m_solveWorkspace[static_cast< size_t >(i)] =
-                        x[static_cast< size_t >(global)];
+                    scratch.panel[static_cast< size_t >(i)] = x[static_cast< size_t >(global)];
                 }
                 if (update_count > 0)
-                    cblas_dgemv(CblasColMajor, CblasNoTrans, update_count, width,
-                                -1.0, panel + width, rows, x.data() + lo, 1,
-                                1.0, m_solveWorkspace.data(), 1);
+                    cblas_dgemv(CblasColMajor, CblasNoTrans, update_count, width, -1.0,
+                                panel + width, rows, x.data() + lo, 1, 1.0, scratch.panel.data(),
+                                1);
                 for (Int i = 0; i < update_count; ++i) {
                     const Int global = m_symbolic->m_supernode_rows[
                         static_cast< size_t >(row_begin + width + i)];
-                    x[static_cast< size_t >(global)] =
-                        m_solveWorkspace[static_cast< size_t >(i)];
+                    x[static_cast< size_t >(global)] = scratch.panel[static_cast< size_t >(i)];
                 }
                 continue;
             }
@@ -1329,21 +1235,19 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
 #if defined(LINSYS_HAS_BLAS)
             if constexpr (std::is_same_v< Scalar, double >) {
                 const Int update_count = rows - width;
-                m_solveWorkspace.resize(static_cast< size_t >(update_count));
+                scratch.panel.resize(static_cast< size_t >(update_count));
                 for (Int i = 0; i < update_count; ++i) {
                     const Int global = m_symbolic->m_supernode_rows[
                         static_cast< size_t >(row_begin + width + i)];
-                    m_solveWorkspace[static_cast< size_t >(i)] =
-                        x[static_cast< size_t >(global)];
+                    scratch.panel[static_cast< size_t >(i)] = x[static_cast< size_t >(global)];
                 }
                 if (update_count > 0)
-                    cblas_dgemv(CblasColMajor, CblasTrans, update_count, width,
-                                -1.0, panel + width, rows,
-                                m_solveWorkspace.data(), 1, 1.0, x.data() + lo, 1);
+                    cblas_dgemv(CblasColMajor, CblasTrans, update_count, width, -1.0, panel + width,
+                                rows, scratch.panel.data(), 1, 1.0, x.data() + lo, 1);
                 cblas_dtrsv(CblasColMajor, CblasLower, CblasTrans, CblasUnit,
                             width, panel, rows, x.data() + lo, 1);
                 if (m_factors.intranodal_pivoted)
-                    unpermuteIntranodalRhs(x, lo, width, Int{1});
+                    unpermuteIntranodalRhs(x, lo, width, Int{1}, scratch);
                 continue;
             }
 #endif
@@ -1364,7 +1268,7 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
                 x[static_cast< size_t >(lo + k)] = value;
             }
             if (m_factors.intranodal_pivoted)
-                unpermuteIntranodalRhs(x, lo, width, Int{1});
+                unpermuteIntranodalRhs(x, lo, width, Int{1}, scratch);
         }
 
         // Un-permute: x_old[old] = x_perm[perm[old]].
@@ -1428,15 +1332,12 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
         return result;
     }
 
-    void permuteIntranodalRhs(std::vector< Scalar >& x, Int lo, Int width,
-                              Int nrhs) const {
-        m_rhsPermutationWorkspace.resize(static_cast< size_t >(width) *
-                                         static_cast< size_t >(nrhs));
+    void permuteIntranodalRhs(std::vector< Scalar >& x, Int lo, Int width, Int nrhs,
+                              SolveWorkspace& scratch) const {
+        scratch.permutation.resize(static_cast< size_t >(width) * static_cast< size_t >(nrhs));
         for (Int rhs_col = 0; rhs_col < nrhs; ++rhs_col) {
             Scalar* column = x.data() + static_cast< size_t >(rhs_col) * m_size;
-            Scalar* workspace =
-                m_rhsPermutationWorkspace.data() +
-                static_cast< size_t >(rhs_col) * width;
+            Scalar* workspace = scratch.permutation.data() + static_cast< size_t >(rhs_col) * width;
             for (Int k = 0; k < width; ++k) {
                 const Int original_local = m_factors.intranodal_perm[
                     static_cast< size_t >(lo + k)];
@@ -1446,15 +1347,12 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
         }
     }
 
-    void unpermuteIntranodalRhs(std::vector< Scalar >& x, Int lo, Int width,
-                                Int nrhs) const {
-        m_rhsPermutationWorkspace.resize(static_cast< size_t >(width) *
-                                         static_cast< size_t >(nrhs));
+    void unpermuteIntranodalRhs(std::vector< Scalar >& x, Int lo, Int width, Int nrhs,
+                                SolveWorkspace& scratch) const {
+        scratch.permutation.resize(static_cast< size_t >(width) * static_cast< size_t >(nrhs));
         for (Int rhs_col = 0; rhs_col < nrhs; ++rhs_col) {
             Scalar* column = x.data() + static_cast< size_t >(rhs_col) * m_size;
-            Scalar* workspace =
-                m_rhsPermutationWorkspace.data() +
-                static_cast< size_t >(rhs_col) * width;
+            Scalar* workspace = scratch.permutation.data() + static_cast< size_t >(rhs_col) * width;
             std::copy_n(column + lo, width, workspace);
             for (Int k = 0; k < width; ++k) {
                 const Int original_local = m_factors.intranodal_perm[
@@ -1492,8 +1390,8 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
         }
     }
 
-    std::vector< Scalar >
-    solveMultipleSupernodal(const std::vector< Scalar >& rhs, Index nrhs) const {
+    std::vector< Scalar > solveMultipleSupernodal(const std::vector< Scalar >& rhs, Index nrhs,
+                                                  SolveWorkspace& scratch) const {
         std::vector< Scalar > x(rhs.size());
         for (Index j = 0; j < nrhs; ++j) {
             const Scalar* source = rhs.data() + static_cast< size_t >(j) * m_size;
@@ -1514,36 +1412,31 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
             const double* panel = m_factors.panel_values.data() +
                                   m_symbolic->m_panel_value_ptr[si];
             if (m_factors.intranodal_pivoted)
-                permuteIntranodalRhs(x, lo, width, nrhs);
+                permuteIntranodalRhs(x, lo, width, nrhs, scratch);
 #if defined(LINSYS_HAS_BLAS)
             if constexpr (std::is_same_v< Scalar, double >) {
                 cblas_dtrsm(CblasColMajor, CblasLeft, CblasLower, CblasNoTrans,
                             CblasUnit, width, nrhs, 1.0, panel, rows,
                             x.data() + lo, m_size);
-                m_solveWorkspace.resize(static_cast< size_t >(update_count) *
-                                        static_cast< size_t >(nrhs));
+                scratch.panel.resize(static_cast< size_t >(update_count) *
+                                     static_cast< size_t >(nrhs));
                 for (Index rhs_col = 0; rhs_col < nrhs; ++rhs_col)
                     for (Int i = 0; i < update_count; ++i) {
                         const Int global = m_symbolic->m_supernode_rows[
                             static_cast< size_t >(row_begin + width + i)];
-                        m_solveWorkspace[static_cast< size_t >(rhs_col) *
-                                             update_count +
-                                         i] =
+                        scratch.panel[static_cast< size_t >(rhs_col) * update_count + i] =
                             x[static_cast< size_t >(rhs_col) * m_size + global];
                     }
                 if (update_count > 0)
-                    cblas_dgemm(CblasColMajor, CblasNoTrans, CblasNoTrans,
-                                update_count, nrhs, width, -1.0, panel + width,
-                                rows, x.data() + lo, m_size, 1.0,
-                                m_solveWorkspace.data(), update_count);
+                    cblas_dgemm(CblasColMajor, CblasNoTrans, CblasNoTrans, update_count, nrhs,
+                                width, -1.0, panel + width, rows, x.data() + lo, m_size, 1.0,
+                                scratch.panel.data(), update_count);
                 for (Index rhs_col = 0; rhs_col < nrhs; ++rhs_col)
                     for (Int i = 0; i < update_count; ++i) {
                         const Int global = m_symbolic->m_supernode_rows[
                             static_cast< size_t >(row_begin + width + i)];
                         x[static_cast< size_t >(rhs_col) * m_size + global] =
-                            m_solveWorkspace[static_cast< size_t >(rhs_col) *
-                                                 update_count +
-                                             i];
+                            scratch.panel[static_cast< size_t >(rhs_col) * update_count + i];
                     }
                 continue;
             }
@@ -1583,27 +1476,24 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
                                   m_symbolic->m_panel_value_ptr[rev];
 #if defined(LINSYS_HAS_BLAS)
             if constexpr (std::is_same_v< Scalar, double >) {
-                m_solveWorkspace.resize(static_cast< size_t >(update_count) *
-                                        static_cast< size_t >(nrhs));
+                scratch.panel.resize(static_cast< size_t >(update_count) *
+                                     static_cast< size_t >(nrhs));
                 for (Index rhs_col = 0; rhs_col < nrhs; ++rhs_col)
                     for (Int i = 0; i < update_count; ++i) {
                         const Int global = m_symbolic->m_supernode_rows[
                             static_cast< size_t >(row_begin + width + i)];
-                        m_solveWorkspace[static_cast< size_t >(rhs_col) *
-                                             update_count +
-                                         i] =
+                        scratch.panel[static_cast< size_t >(rhs_col) * update_count + i] =
                             x[static_cast< size_t >(rhs_col) * m_size + global];
                     }
                 if (update_count > 0)
-                    cblas_dgemm(CblasColMajor, CblasTrans, CblasNoTrans, width,
-                                nrhs, update_count, -1.0, panel + width, rows,
-                                m_solveWorkspace.data(), update_count, 1.0,
+                    cblas_dgemm(CblasColMajor, CblasTrans, CblasNoTrans, width, nrhs, update_count,
+                                -1.0, panel + width, rows, scratch.panel.data(), update_count, 1.0,
                                 x.data() + lo, m_size);
                 cblas_dtrsm(CblasColMajor, CblasLeft, CblasLower, CblasTrans,
                             CblasUnit, width, nrhs, 1.0, panel, rows,
                             x.data() + lo, m_size);
                 if (m_factors.intranodal_pivoted)
-                    unpermuteIntranodalRhs(x, lo, width, nrhs);
+                    unpermuteIntranodalRhs(x, lo, width, nrhs, scratch);
                 continue;
             }
 #endif
@@ -1626,7 +1516,7 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
                 }
             }
             if (m_factors.intranodal_pivoted)
-                unpermuteIntranodalRhs(x, lo, width, nrhs);
+                unpermuteIntranodalRhs(x, lo, width, nrhs, scratch);
         }
 
         std::vector< Scalar > result(rhs.size());
@@ -1886,16 +1776,10 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
     std::vector< double > m_localSubdiagonal;
     std::vector< int8_t > m_localPivotBlocks;
     std::vector< Int > m_localPivotPermutation;
-    std::vector< NumericEntry > m_numericEntries;
-    std::vector< NumericEntry > m_canonicalEntries;
-    std::vector< Int > m_permutedAp;
-    std::vector< Int > m_permutedAi;
-    std::vector< double > m_permutedAx;
+    linsys::PreparedSymmetricCSC< Scalar, Index > m_prepared;
     std::vector< double > m_updatePanel;
     std::vector< double > m_scaledUpdatePanel;
     std::vector< double > m_updateProduct;
-    mutable std::vector< double > m_solveWorkspace;
-    mutable std::vector< Scalar > m_rhsPermutationWorkspace;
 
 };
 

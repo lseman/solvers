@@ -93,16 +93,58 @@ class NormalEqLDLT {
         m_A = A;
         m_n = A.cols();
         m_m = A.rows();
-        m_At = Eigen::SparseMatrix< double, Eigen::ColMajor, int >(m_A.transpose());
         m_ldlt.reset();
         m_ldlt.setRegularization(1e-11);
-        // Full-matrix AMD is safe here: M is SPD, every pivot has the same
-        // sign, so there is no block-boundary sign-change risk (unlike the
-        // augmented system).
+        // Prepare the lower product pattern and rank-one scatter destinations
+        // once. A is fixed until the next analyzePattern call.
+        std::vector< std::vector< NEIndex > > rows(static_cast< size_t >(m_m));
+        for (int i = 0; i < m_m; ++i)
+            rows[i].push_back(i);
+        for (int j = 0; j < m_n; ++j) {
+            for (Eigen::SparseMatrix< double >::InnerIterator ii(m_A, j); ii; ++ii)
+                for (Eigen::SparseMatrix< double >::InnerIterator jj(m_A, j); jj; ++jj)
+                    if (ii.row() >= jj.row())
+                        rows[jj.row()].push_back(ii.row());
+        }
+        m_product = {};
+        m_product.n = m_m;
+        m_product.Ap.assign(static_cast< size_t >(m_m) + 1, 0);
+        m_diagonalOffsets.resize(static_cast< size_t >(m_m));
+        for (int col = 0; col < m_m; ++col) {
+            auto& column = rows[col];
+            std::sort(column.begin(), column.end());
+            column.erase(std::unique(column.begin(), column.end()), column.end());
+            if (column.size() >
+                static_cast< size_t >(std::numeric_limits< NEIndex >::max()) - m_product.Ai.size())
+                throw std::overflow_error("normal equations: product exceeds index capacity");
+            m_diagonalOffsets[col] = static_cast< NEIndex >(m_product.Ai.size());
+            m_product.Ai.insert(m_product.Ai.end(), column.begin(), column.end());
+            m_product.Ap[col + 1] = static_cast< NEIndex >(m_product.Ai.size());
+        }
+        m_product.Ax.resize(m_product.Ai.size());
+        m_contributions.clear();
+        for (int j = 0; j < m_n; ++j) {
+            for (Eigen::SparseMatrix< double >::InnerIterator ii(m_A, j); ii; ++ii) {
+                for (Eigen::SparseMatrix< double >::InnerIterator jj(m_A, j); jj; ++jj) {
+                    if (ii.row() < jj.row())
+                        continue;
+                    const auto begin = m_product.Ai.begin() + m_product.Ap[jj.row()];
+                    const auto end = m_product.Ai.begin() + m_product.Ap[jj.row() + 1];
+                    const auto offset =
+                        std::lower_bound(begin, end, ii.row()) - m_product.Ai.begin();
+                    m_contributions.push_back(
+                        {static_cast< NEIndex >(offset), j, ii.value() * jj.value()});
+                }
+            }
+        }
+        m_Dinv.resize(static_cast< size_t >(m_n));
     }
 
     void factorize(const std::vector< NEReal >& theta, const std::vector< NEReal >& regP,
                   const std::vector< NEReal >& regD) {
+        if (theta.size() != static_cast< size_t >(m_n) || regP.size() != theta.size() ||
+            regD.size() != static_cast< size_t >(m_m))
+            throw std::invalid_argument("normal equations: diagonal size mismatch");
         if (m_n == 0 || m_m == 0)
             return;
 
@@ -112,59 +154,13 @@ class NormalEqLDLT {
             m_Dinv[static_cast< size_t >(j)] = (d != 0.0) ? 1.0 / d : 0.0;
         }
 
-        // M = A * Dinv * A^T + diag(regD), full symmetric matrix — both
-        // triangles are built explicitly since SupernodalLDLT::factorizeMatrix
-        // expects a full symmetric CSC (it extracts the lower triangle
-        // itself; see buildPermutedLowerColumns in supernodal_ldlt.h).
-        std::vector< Eigen::Triplet< double > > triplets;
-        triplets.reserve(static_cast< size_t >(m_A.nonZeros()) * 4);
-
-        // For each primal column j (contraction index), the rows it touches
-        // in A contribute a rank-1 update scaled by Dinv[j] to M.
-        for (int j = 0; j < m_n; ++j) {
-            const NEReal scale = m_Dinv[static_cast< size_t >(j)];
-            if (scale == 0.0)
-                continue;
-            for (Eigen::SparseMatrix< double, Eigen::ColMajor, int >::InnerIterator ii(m_A, j); ii;
-                 ++ii) {
-                const int row_i = ii.row();
-                const double val_i = ii.value();
-                for (Eigen::SparseMatrix< double, Eigen::ColMajor, int >::InnerIterator jj(m_A, j);
-                     jj; ++jj) {
-                    const int row_j = jj.row();
-                    triplets.emplace_back(row_i, row_j, val_i * jj.value() * scale);
-                }
-            }
-        }
-        for (int i = 0; i < m_m; ++i) {
-            triplets.emplace_back(i, i, regD[static_cast< size_t >(i)]);
-        }
-
-        Eigen::SparseMatrix< double, Eigen::ColMajor, int > M(m_m, m_m);
-        M.setFromTriplets(triplets.begin(), triplets.end(),
-                          [](const double& a, const double& b) { return a + b; });
-        M.makeCompressed();
-
-        linsys::SparseCSC< NEReal, NEIndex > csc;
-        csc.n = m_m;
-        csc.Ap.assign(static_cast< size_t >(m_m) + 1, 0);
-        for (int j = 0; j < m_m; ++j) {
-            csc.Ap[static_cast< size_t >(j) + 1] =
-                csc.Ap[static_cast< size_t >(j)] + static_cast< NEIndex >(M.col(j).nonZeros());
-        }
-        csc.Ai.reserve(static_cast< size_t >(M.nonZeros()));
-        csc.Ax.reserve(static_cast< size_t >(M.nonZeros()));
-        for (int j = 0; j < m_m; ++j) {
-            for (Eigen::SparseMatrix< double, Eigen::ColMajor, int >::InnerIterator it(M, j); it;
-                 ++it) {
-                csc.Ai.push_back(it.row());
-                csc.Ax.push_back(it.value());
-            }
-        }
-
-        m_ldlt.factorizeMatrix(csc);
-        m_theta = theta;
-        m_regP = regP;
+        std::fill(m_product.Ax.begin(), m_product.Ax.end(), NEReal(0));
+        for (const auto& contribution : m_contributions)
+            m_product.Ax[contribution.destination] +=
+                contribution.weight * m_Dinv[contribution.primalColumn];
+        for (int i = 0; i < m_m; ++i)
+            m_product.Ax[m_diagonalOffsets[i]] += regD[static_cast< size_t >(i)];
+        m_ldlt.factorizeMatrix(m_product);
     }
 
     /**
@@ -216,10 +212,15 @@ class NormalEqLDLT {
     int m_n;
     int m_m;
     Eigen::SparseMatrix< double, Eigen::ColMajor, int > m_A;
-    Eigen::SparseMatrix< double, Eigen::ColMajor, int > m_At;
+    struct Contribution {
+        NEIndex destination;
+        int primalColumn;
+        NEReal weight;
+    };
+    linsys::SparseCSC< NEReal, NEIndex > m_product;
+    std::vector< Contribution > m_contributions;
+    std::vector< NEIndex > m_diagonalOffsets;
     std::vector< NEReal > m_Dinv;
-    std::vector< NEReal > m_theta;
-    std::vector< NEReal > m_regP;
     supernodal::SupernodalLDLT< NEReal, NEIndex > m_ldlt;
 };
 

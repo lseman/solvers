@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 #include "../common/sparse_csc.h"
+#include "../common/symmetric_csc.h"
 #include "../common/trisolve.h"
 #include "../simd/ldlt_simd.h"
 
@@ -158,30 +159,13 @@ inline void BunchKaufmanLDLT::factorizeImpl(const MatrixType& A) {
     auto W = [&w, N](Int i, Int j) -> Real& {
         return w[static_cast< size_t >(i) * N + static_cast< size_t >(j)];
     };
-    // Select one original triangle before mirroring. This accepts full,
-    // upper-only and lower-only storage without doubling symmetric entries.
-    // Duplicate coordinates within the selected triangle contribute their sum.
-    bool use_upper = false;
-    for (Int j = 0; j < n && !use_upper; ++j)
-        for (Int p = A.Ap[static_cast<size_t>(j)];
-             p < A.Ap[static_cast<size_t>(j) + 1]; ++p)
-            if (A.Ai[static_cast<size_t>(p)] < j) {
-                use_upper = true;
-                break;
-            }
+    linsys::PreparedSymmetricCSC< Real, Int > prepared;
+    prepared.prepare(A);
+    const auto& canonical = prepared.matrix();
     for (Int j = 0; j < n; ++j) {
-        for (Int p = static_cast< Int >(A.Ap[static_cast< size_t >(j)]);
-             p < static_cast< Int >(A.Ap[static_cast< size_t >(j + 1)]); ++p) {
-            const Int i = A.Ai[static_cast< size_t >(p)];
-            const Real v = A.Ax[static_cast< size_t >(p)];
-            if (!std::isfinite(v))
-                throw std::invalid_argument("BK: matrix entries must be finite");
-            if ((use_upper && i > j) || (!use_upper && i < j))
-                continue;
-            W(i, j) += v;
-            if (!std::isfinite(W(i, j)))
-                throw std::runtime_error("BK: matrix entry sum overflow");
-            W(j, i) = W(i, j);
+        for (Int p = canonical.Ap[j]; p < canonical.Ap[j + 1]; ++p) {
+            const Int i = canonical.Ai[p];
+            W(i, j) = W(j, i) = canonical.Ax[p];
         }
     }
 

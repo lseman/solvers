@@ -79,12 +79,12 @@ All implementations emphasize numerical stability, cache-friendly memory layout,
 
 ### Python Bindings
 
-Build with CMake and install via pip:
+Build the native extensions and use the Python sources directly:
 
 ```bash
 cmake -B build -DCMAKE_BUILD_TYPE=Release
-make -C build
-pip install build/*.whl
+cmake --build build -j
+export PYTHONPATH="$PWD/python:$PWD/build:$PYTHONPATH"
 ```
 
 ### C++ Header-Only
@@ -92,12 +92,14 @@ pip install build/*.whl
 Include directly for linear system solvers:
 
 ```cpp
-#include "qdldl.h"
-#include "supernodes.h"
-#include "amd.h"
+#include "linear_system/qdldl/qdldl.h"
+#include "linear_system/supernodes.h"
+#include "linear_system/common/amd.h"
 ```
 
-Requires: C++20 or later, Eigen 3.4+
+Requires C++20 or later. The core linear-system headers are Eigen-free;
+Eigen adapters and optimization solvers require Eigen 3.4+. KLU additionally
+links the `solvers_klu` target.
 
 Compile solver code with IEEE floating-point semantics (for example, `-O3`
 on GCC/Clang or `/fp:precise` on MSVC). Avoid `-Ofast`, `-ffast-math`, and
@@ -123,7 +125,7 @@ std::vector<double> x = solver.solve(num, b);
 ### Example: LDLᵀ Factorization
 
 ```cpp
-#include "qdldl.h"
+#include "linear_system/qdldl/qdldl.h"
 using namespace qdldl23;
 
 // Assemble upper-triangular CSC matrix
@@ -145,7 +147,7 @@ solve(F, x.data());
 ### Example: AMD Reordering
 
 ```cpp
-#include "amd.h"
+#include "linear_system/common/amd.h"
 
 AMDReorderingArray amd(true);  // aggressive absorption
 auto [perm, stats] = amd.compute_fill_reducing_permutation(A);
@@ -156,7 +158,7 @@ std::cout << "Bandwidth reduction: " << stats.bandwidth_reduction << "\n";
 ### Example: QP via OSQP
 
 ```cpp
-#include "osqp.h"
+#include "qp/osqp.h"
 using namespace sosqp;
 
 sparse_osqp_solver solver(Settings{});
@@ -185,13 +187,103 @@ if (solver.solve()) {
 }
 ```
 
-## Design Notes
+## Repository layout and shared modules
 
-- **No dynamic allocation in hot loops**: Temporary buffers are pre-allocated
-- **Pattern reuse**: Factorization patterns cached across updates
-- **SIMD-friendly**: Data layouts and kernels designed for modern CPUs
-- **Numerically stable**: Exact-zero pivots, iterative refinement, scaling
-- **Header-only**: No build system required; easy integration
+- `linear_system/common/`: CSC storage/validation, prepared symmetric input,
+  ordering, symbolic metadata, triangular solves, and dense pivoting kernels.
+- `linear_system/ldlt/`, `qdldl/`, `klu/`: algorithm-specific factorization.
+- `linear_system/simd/`: low-level CPU kernels; `eigen_interop/`: optional Eigen adapters.
+- `ipm/`, `qp/`, `pdlp/`: optimization algorithms and their linear-system integration.
+- `python/bindings/`: native bindings; `python/obp/`: Python modeling layer.
+- `tests/`: C++ regression tests; `python/tests/`: Python regression tests.
+- `benchmarks/`: standalone timing programs; `examples/`: usage examples.
+
+### Matrix storage contracts
+
+`linsys::SparseCSC<Scalar, Index>` is an owning square CSC container. Public
+solver entry points validate column pointers, array lengths, and row bounds.
+KLU accepts general unsymmetric matrices and retains its aggregate input type;
+it shares structural validation while preserving its existing normalization rules. QDLDL requires upper-triangular input with explicit diagonal entries;
+call `linsys::finalize_upper_inplace` to sort and coalesce it.
+
+Simplicial LDLT, supernodal LDLT, and dense Bunch–Kaufman accept upper-only,
+lower-only, or full symmetric storage. Duplicate values are summed within
+each triangle. Full storage requires both mirrors with matching sums, within
+32 scalar machine epsilons relative to `max(1, |upper sum|, |lower sum|)`.
+Mixed partial triangles are rejected. Supernodal storage can also be declared
+explicitly with `setSymmetricStorage`. The legacy `schur_frontal` Eigen entry
+point currently delegates to simplicial elimination.
+
+Permutations use `perm[old] = new` and `iperm[new] = old` throughout the shared
+ordering interface. Bunch–Kaufman factor permutations separately describe the
+original row at each pivoted factor position.
+
+### Repeated factorizations and solves
+
+`linsys::PreparedSymmetricCSC` caches canonical lower CSC and the input-value
+scatter map after permutation. An unchanged input `Ap`/`Ai` layout updates
+values without allocation or sorting. A different encoding of the same symmetric
+pattern rebuilds this map. Changing the symmetric pattern requires analysis.
+
+Simplicial LDLT prepares structural fill and contributor lists per solver
+instance, retains structural zeros, and caches reciprocal pivots. Use
+`refactorizeSamePattern` for numeric updates. Its warmed numeric factorization
+and `solveInto` do not allocate:
+
+```cpp
+ldlt::SimplicialLDLT<> solver(A);
+std::vector<double> x(A.n), workspace(A.n);
+solver.refactorizeSamePattern(A);  // A.Ax may change; symmetric pattern must match
+solver.solveInto(b, x, workspace);
+```
+
+The workspace must have exactly `n` elements and must not overlap input or
+output. Input and output may alias. Convenience `solve` still returns an owning
+vector. Supernodal `solve` and `solveMultiple` accept a `SolveWorkspace&` overload
+for reusable panel/permutation scratch; each concurrent caller needs its own
+workspace. Factorization and lazy factor inspection require exclusive access.
+
+Normal-equation IPM assembly caches the product structure and rank-one
+contribution destinations when `analyzePattern` receives `A`. This trades
+persistent contribution storage, proportional to the sum of squared column
+degrees, for cheaper repeated updates. Reanalyze when `A` changes.
+
+Simplicial LDLT supports real floating-point scalars and signed indices; shared
+symbolic ordering currently limits dimensions and input offsets to 32-bit range.
+Supernodal LDLT explicitly requires `double`/`int32_t`. Standalone Bunch–Kaufman
+uses sparse-aware updates where applicable, while retaining a dense working
+matrix with quadratic storage.
+
+### Building and validating the C++ core
+
+```bash
+cmake -S . -B build-core -DBUILD_PYTHON=OFF -DBUILD_IPM=OFF \
+  -DBUILD_SOLVER_TESTS=ON -DBUILD_SOLVER_BENCHMARKS=ON
+cmake --build build-core -j
+ctest --test-dir build-core --output-on-failure
+./build-core/bench_supernodal
+```
+
+`solvers_headers` contains the Eigen-free interface, `solvers_eigen` adds Eigen,
+and `solvers_klu` builds the compiled LU implementation. A configuration with
+`BUILD_PYTHON=OFF` and tests/benchmarks disabled needs neither Eigen nor Python.
+Dependencies are fetched only when needed; installed Eigen is preferred.
+
+Ordinary Release floating-point semantics and the existing Haswell CPU baseline
+(on x86-64) are the defaults. `SOLVERS_CPU_ARCH` controls that target-scoped
+baseline; set `-DSOLVERS_CPU_ARCH=` for portable code. Three incoming refinement
+ratio tests are sensitive to this change in arithmetic and also fail on a clean
+upstream portable build, although their monotone-error checks pass.
+`SOLVERS_NATIVE_ARCH`, `SOLVERS_FAST_MATH`, and `SOLVERS_ENABLE_LTO` are explicit
+opt-ins. Fast math weakens nonfinite checks and must be validated for the intended
+workload. `WITH_BLAS` enables supernodal BLAS kernels only when a usable CBLAS
+interface is detected. SIMD tests cover scalar and compiler-default paths;
+AVX2 and AVX-512 branches are also compiled when the compiler supports them.
+Execute ISA-specific binaries only on compatible CPUs.
+
+The automatic backend heuristic is structural and has not been recalibrated for
+the faster simplicial refactorization path. Benchmark representative matrices
+and repeated-update workloads before selecting a backend for production.
 
 ## License
 

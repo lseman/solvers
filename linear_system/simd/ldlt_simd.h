@@ -11,22 +11,22 @@
 #include <cstring>
 
 // SIMD capability detection
-#if defined(__AVX512F__) && defined(__AVX512VL__)
+#if !defined(LINSYS_DISABLE_SIMD) && defined(__AVX512F__) && defined(__AVX512VL__)
 #define LDLT_HAS_AVX512 1
 #define LDLT_HAS_AVX2 1
 #define LDLT_SIMD_WIDTH 8
 #include <immintrin.h>
-#elif defined(__AVX2__) && defined(__FMA__)
+#elif !defined(LINSYS_DISABLE_SIMD) && defined(__AVX2__) && defined(__FMA__)
 #define LDLT_HAS_AVX512 0
 #define LDLT_HAS_AVX2 1
 #define LDLT_SIMD_WIDTH 4
 #include <immintrin.h>
-#elif defined(__SSE2__)
+#elif !defined(LINSYS_DISABLE_SIMD) && defined(__SSE2__)
 #define LDLT_HAS_AVX512 0
 #define LDLT_HAS_AVX2 0
 #define LDLT_HAS_SSE2 1
 #define LDLT_SIMD_WIDTH 2
-#include <xmmintrin.h>
+#include <emmintrin.h>
 #else
 #define LDLT_HAS_AVX512 0
 #define LDLT_HAS_AVX2 0
@@ -41,13 +41,13 @@ namespace ldlt {
 
 // Cache prefetching
 inline void prefetch_read(const void* addr) {
-#if defined(__SSE2__)
+#if !defined(LINSYS_DISABLE_SIMD) && defined(__SSE2__)
     _mm_prefetch(static_cast< const char* >(addr), _MM_HINT_T0);
 #endif
 }
 
 inline void prefetch_write(const void* addr) {
-#if defined(__SSE2__)
+#if !defined(LINSYS_DISABLE_SIMD) && defined(__SSE2__)
     _mm_prefetch(static_cast< const char* >(addr), _MM_HINT_T0);
 #endif
 }

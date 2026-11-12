@@ -1,5 +1,6 @@
-#include "linear_system/klu/klu.h"
 #include "linear_system/common/ordering.h"
+#include "linear_system/common/sparse_csc.h"
+#include "linear_system/klu/klu.h"
 
 #include <algorithm>
 #include <cmath>
@@ -16,17 +17,7 @@ namespace klu {
 namespace {
 
 void validate_matrix(const SparseCSC<int>& a) {
-    if (a.n < 0) throw std::invalid_argument("KLU: negative matrix dimension");
-    if (a.n == 0 && a.Ap.empty() && a.Ai.empty() && a.Ax.empty()) return;
-    if (a.Ap.size() != static_cast<size_t>(a.n) + 1 || a.Ap.front() != 0)
-        throw std::invalid_argument("KLU: invalid CSC column pointers");
-    if (a.Ap.back() < 0 || static_cast<size_t>(a.Ap.back()) != a.Ai.size() ||
-        a.Ai.size() != a.Ax.size())
-        throw std::invalid_argument("KLU: CSC storage sizes do not match");
-    for (size_t j = 1; j < a.Ap.size(); ++j)
-        if (a.Ap[j] < a.Ap[j-1]) throw std::invalid_argument("KLU: nonmonotone CSC pointers");
-    for (int row : a.Ai)
-        if (row < 0 || row >= a.n) throw std::invalid_argument("KLU: CSC row index out of range");
+    linsys::validate_csc(a);
     if (!std::all_of(a.Ax.begin(), a.Ax.end(), [](double v) { return std::isfinite(v); }))
         throw std::invalid_argument("KLU: matrix entries must be finite");
 }

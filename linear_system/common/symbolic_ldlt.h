@@ -113,8 +113,12 @@ class SymbolicLDLTBuilder {
     template < typename Scalar, typename Index >
     static std::shared_ptr< const SymbolicLDLT >
     analyzeSimplicial(const SparseCSC< Scalar, Index >& a) {
-        if (a.n < 0)
-            throw std::invalid_argument("ldlt: negative matrix dimension");
+        validate_csc(a);
+        if (static_cast< uint64_t >(a.n) >
+                static_cast< uint64_t >(std::numeric_limits< int32_t >::max()) ||
+            a.Ai.size() > static_cast< size_t >(std::numeric_limits< int32_t >::max()))
+            throw std::overflow_error(
+                "ldlt: symbolic analysis requires 32-bit dimensions and offsets");
         if (a.Ap.size() != static_cast< size_t >(a.n) + 1 ||
             a.Ap.empty() || a.Ap.front() != Index{0} ||
             a.Ai.size() != a.Ax.size() ||
@@ -160,6 +164,7 @@ class SymbolicLDLTBuilder {
 
 template < typename Scalar, typename Index >
 std::uint64_t symmetric_pattern_hash(const SparseCSC< Scalar, Index >& a) {
+    validate_csc(a);
     std::vector< std::pair< Index, Index > > entries;
     entries.reserve(a.Ai.size());
     for (Index col = 0; col < a.n; ++col) {
