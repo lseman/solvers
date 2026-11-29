@@ -116,7 +116,10 @@ void print(std::string_view matrixName, std::string_view backend,
 int main() {
   const std::vector<std::pair<std::string_view, SpMat>> matrices{
       {"banded", bandedSpd(1000, 4)},
+      {"band-medium", bandedSpd(600, 16)},
+      {"band-wide", bandedSpd(600, 32)},
       {"block-arrow", blockArrowSpd(1000, 32)},
+      {"arrow-wide", blockArrowSpd(600, 80)},
       {"dense-panel", bandedSpd(600, 80)},
   };
   const std::vector<std::pair<std::string_view, Solver::BackendPolicy>>

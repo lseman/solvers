@@ -53,8 +53,11 @@ struct PIQPSettings {
     /// Proximal method parameters (Algorithm 2 in Schwan et al. 2023)
     double rho_init = 1e-2;  /// initial x-proximal penalty
     double delta_init = 1e-1;  /// initial constraint-proximal penalty
-    double rho_floor = 1e-9;  /// min rho (prevent over-shrinking)
-    double delta_floor = 1e-9;  /// min delta
+    // Larger floors can retain proximal bias after complementarity closes on
+    // ill-conditioned LPs. Keep the defaults at the diagonal regularization
+    // scale; callers can still request larger floors explicitly.
+    double rho_floor = 1e-12;  /// min rho (prevent over-shrinking)
+    double delta_floor = 1e-12;  /// min delta
 
     /// Step acceptance
     double tau = 0.995;  /// fraction-to-boundary margin

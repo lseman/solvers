@@ -281,9 +281,12 @@ interface is detected. SIMD tests cover scalar and compiler-default paths;
 AVX2 and AVX-512 branches are also compiled when the compiler supports them.
 Execute ISA-specific binaries only on compatible CPUs.
 
-The automatic backend heuristic is structural and has not been recalibrated for
-the faster simplicial refactorization path. Benchmark representative matrices
-and repeated-update workloads before selecting a backend for production.
+The automatic backend heuristic combines symbolic intensity with square-front
+storage relative to retained panel storage. Tall, narrow fronts with more than
+fourfold storage expansion prefer simplicial elimination; required pivoting and
+explicit storage modes retain the supernodal path. This is a structural estimate,
+so benchmark representative matrices and repeated-update workloads before
+selecting a backend for production.
 
 ## License
 

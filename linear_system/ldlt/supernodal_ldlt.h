@@ -776,6 +776,8 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
 
     void selectBackend() {
         long double work = 0.0;
+        long double frontal_storage = 0.0;
+        long double panel_storage = 0.0;
         std::uint64_t nnz = 0;
         std::uint64_t strict_nnz = 0;
         for (size_t si = 0; si < m_symbolic->m_supernode_ranges.size(); ++si) {
@@ -783,6 +785,8 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
             const Int width = hi - lo + 1;
             const Int rows = m_symbolic->m_supernode_row_ptr[si + 1] -
                              m_symbolic->m_supernode_row_ptr[si];
+            frontal_storage += static_cast< long double >(rows) * rows;
+            panel_storage += static_cast< long double >(rows) * width;
             for (Int col = 0; col < width; ++col) {
                 const long double count = static_cast< long double >(rows - col);
                 nnz += static_cast< std::uint64_t >(rows - col);
@@ -815,8 +819,15 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
             return;
         }
 
+        // The numeric supernodal path assembles square fronts, including
+        // update/update blocks. Tall, narrow panels repeatedly pay for those
+        // blocks without retaining them. Intensity alone mistakes this extra
+        // work for useful dense computation. Prefer simplicial when square
+        // front storage exceeds useful panel storage by more than fourfold.
+        // Keep the mandatory supernodal policies above for pivoting/storage
+        // modes that the simplicial backend does not implement.
         m_symbolic_builder->m_backend =
-            intensity > m_supernodalThreshold
+            intensity > m_supernodalThreshold && frontal_storage <= 4 * panel_storage
                 ? SymbolicLDLT::Backend::Supernodal
                 : SymbolicLDLT::Backend::Simplicial;
     }

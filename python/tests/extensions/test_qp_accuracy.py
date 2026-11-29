@@ -308,6 +308,42 @@ def test_osqp_polishing_returns_consistent_primal_dual_pair(sparse_input):
     assert dual < unpolished["residuals"]["dua_inf"] / 1000
 
 
+@pytest.mark.parametrize("tiny_row_first", [False, True])
+def test_osqp_equilibrates_rows_beyond_initial_sample(tiny_row_first):
+    osqp = pytest.importorskip("osqp")
+    settings = osqp.Settings()
+    settings.eps_abs = settings.eps_rel = 1e-11
+    settings.polish = False  # Exercise ADMM scaling without active-set recovery.
+    A = np.eye(6)
+    A[-1, -1] = 1e-6
+    if tiny_row_first:
+        A = np.roll(A, 1, axis=0)
+    upper = A @ np.ones(6)
+    result = osqp.solve(np.eye(6), -2 * np.ones(6), A, np.zeros(6), upper,
+                        settings=settings)
+    assert result["status"] == "solved"
+    # The planted optimum is x=1, with y_i=1/A_ii before row permutation.
+    np.testing.assert_allclose(result["x"], np.ones(6), atol=2e-5, rtol=0)
+    assert np.max(np.maximum(A @ result["x"] - upper, 0)) < 2e-11
+    assert np.linalg.norm(result["x"] - 2 + A.T @ result["y"], np.inf) < 1e-9
+
+
+def test_osqp_polish_ignores_dual_roundoff_on_interior_row():
+    osqp = pytest.importorskip("osqp")
+    settings = osqp.Settings()
+    settings.enable_ruiz = False
+    settings.eps_abs = settings.eps_rel = 1e-8
+    A = np.array([[1., 0.], [0., 1.], [1., 1.]])
+    result = osqp.solve(np.eye(2), np.array([-2., -4.]), A,
+                        np.zeros(3), np.array([1., 1., 10.]), settings=settings,
+                        x0=np.ones(2), y0=np.array([1., 3., -1e-17]))
+    assert result["status"] == "solved"
+    assert result["x_polish"] is not None
+    np.testing.assert_allclose(result["x"], np.ones(2), atol=1e-10, rtol=0)
+    np.testing.assert_allclose(result["y"], [1., 3., 0.], atol=1e-10, rtol=0)
+    assert np.linalg.norm(result["x"] + [-2., -4.] + A.T @ result["y"], np.inf) < 1e-10
+
+
 def test_osqp_polish_rejects_wrong_multiplier_sign():
     osqp = pytest.importorskip("osqp")
     P, A = np.ones((1, 1)), np.ones((1, 1))

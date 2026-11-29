@@ -588,22 +588,29 @@ class sparse_osqp_solver {
 
         Settings cfg = cfg_;
 
-        // ---- Optional modified Ruiz scaling (skip if problem looks balanced)
+        // Inspect every row and column before skipping equilibration. A small
+        // sample misses badly scaled coefficients later in sparse matrices.
+        // Use norms rather than individual entries: small off-diagonals alone
+        // do not make a balanced problem need scaling.
         Scaling S;
         S.reset(n, m);
         if (cfg.enable_ruiz) {
-            // Quick heuristic: check P and A magnitudes to avoid redundant scaling
-            Scalar P_scale = 0.0, A_scale = 0.0;
-            for (int j = 0; j < std::min(5, n); ++j)
-                P_scale = std::max(P_scale, col_inf_norm(P, j));
-            for (int i = 0; i < std::min(5, m); ++i)
-                A_scale = std::max(A_scale, row_inf_norm(A, i));
-            bool needs_scaling =
-                ((P_scale > 0) && (P_scale < 0.1 || P_scale > 10.0)) ||
-                ((A_scale > 0) && (A_scale < 0.1 || A_scale > 10.0)) ||
-                ((P_scale > 0) && (A_scale > 0) &&
-                 (std::max(P_scale, A_scale) / std::min(P_scale, A_scale) > 10.0));
-            if (needs_scaling) {
+            Scalar smallest = std::numeric_limits<Scalar>::infinity();
+            Scalar largest = 0.;
+            auto consider = [&](Scalar norm) {
+                if (norm > 0.) {
+                    smallest = std::min(smallest, norm);
+                    largest = std::max(largest, norm);
+                }
+            };
+            for (int j = 0; j < n; ++j) {
+                consider(col_inf_norm(P, j));
+                consider(col_inf_norm(A, j));
+            }
+            const Vec row_norms = solvers::ruiz::row_inf_norms(A);
+            for (int i = 0; i < m; ++i) consider(row_norms[i]);
+            consider(inf_norm(q));
+            if (largest > 10. || smallest < 0.1 || largest > 10. * smallest) {
                 ruiz_equilibrate_modified(P, q, A, l, u, cfg.ruiz_max_iter,
                                           cfg.ruiz_tol, P_use, q_use, A_use,
                                           l_use, u_use, S);
@@ -1058,9 +1065,10 @@ class sparse_osqp_solver {
         if (out.x.size() != n || out.z.size() != m || out.y.size() != m) return;
 
         // ---- Active set selection
-        // Include a row in L if: y_i < 0 OR (z_i is near l_i)
-        // Include a row in U if: y_i > 0 OR (z_i is near u_i)
-        // Note: if both sides hit (rare, due to eq rows), prefer sign(y).
+        // Activity requires proximity to a bound. Tiny dual roundoff on an
+        // interior row must not turn it into an equality in the polishing
+        // system. When both bounds are near, use the dual sign; exact equality
+        // rows are always active, including when their multiplier is zero.
         const Scalar tau_act = 1e-6;  // proximity tolerance to bounds
         std::vector<int> L, U;
         L.reserve(m);
@@ -1073,12 +1081,14 @@ class sparse_osqp_solver {
             const bool nearL = hasL && (out.z[i] - l[i] <= tau_act);
             const bool nearU = hasU && (u[i] - out.z[i] <= tau_act);
 
-            if (out.y[i] < 0 && hasL) {
+            if (out.y[i] < 0 && nearL) {
                 L.push_back(i);
-            } else if (out.y[i] > 0 && hasU) {
+            } else if (out.y[i] > 0 && nearU) {
                 U.push_back(i);
             } else {
-                if (nearL && !nearU)
+                if (hasL && hasU && l[i] == u[i])
+                    L.push_back(i);
+                else if (nearL && !nearU)
                     L.push_back(i);
                 else if (nearU && !nearL)
                     U.push_back(i);

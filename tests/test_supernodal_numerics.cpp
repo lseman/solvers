@@ -4,6 +4,47 @@
 #include "linear_system/eigen_interop/supernodal_eigen_interop.h"
 
 int main() {
+    // Tall fronts should use simplicial elimination automatically, while
+    // dense blocks with short update tails should retain the supernodal path.
+    // Check policy overrides and residuals, not machine-dependent timings.
+    for (bool banded : {false, true}) {
+        constexpr int n = 240;
+        Eigen::MatrixXd matrix = Eigen::MatrixXd::Zero(n, n);
+        for (int j = 0; j < n; ++j) {
+            for (int i = j + 1; i < n; ++i) {
+                if ((banded && i - j <= 40) ||
+                    (!banded && (i / 24 == j / 24 || i == n - 1))) {
+                    matrix(i, j) = matrix(j, i) = -0.01;
+                    matrix(i, i) += 0.01;
+                    matrix(j, j) += 0.01;
+                }
+            }
+            matrix(j, j) += 1.;
+        }
+        Eigen::SparseMatrix<double> sparse = matrix.sparseView();
+        auto csc = supernodal::eigen_to_csc<double, int>(sparse);
+        using Solver = supernodal::SupernodalLDLT<double, int>;
+        Solver automatic;
+        automatic.compute(csc);
+        if (automatic.isSupernodal() == banded) {
+            std::cerr << "Unexpected automatic backend for banded=" << banded << '\n';
+            return EXIT_FAILURE;
+        }
+        for (auto policy : {Solver::BackendPolicy::Automatic,
+                            Solver::BackendPolicy::ForceSimplicial,
+                            Solver::BackendPolicy::ForceSupernodal}) {
+            Solver solver;
+            solver.setBackendPolicy(policy);
+            solver.compute(csc);
+            if ((policy == Solver::BackendPolicy::ForceSupernodal && !solver.isSupernodal()) ||
+                (policy == Solver::BackendPolicy::ForceSimplicial && solver.isSupernodal()))
+                return EXIT_FAILURE;
+            Eigen::VectorXd rhs = Eigen::VectorXd::LinSpaced(n, 0.5, 1.5);
+            auto x = supernodal::solveEigen(solver, rhs);
+            if ((sparse * x - rhs).norm() / rhs.norm() > 1e-12)
+                return EXIT_FAILURE;
+        }
+    }
     int frontal_cases = 0;
     double worst_residual = 0.0, worst_reconstruction = 0.0;
     for (int n : {12, 21, 50}) {

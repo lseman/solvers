@@ -104,7 +104,7 @@ def test_qp_benchmark_serializes_failed_numerics():
     assert json.loads(json.dumps(value, allow_nan=False)) == dict(objective=None, residuals=dict(dual=None))
 
 
-@pytest.mark.parametrize("name", ["afiro", "adlittle", "israel"])
+@pytest.mark.parametrize("name", ["afiro", "adlittle", "israel", "perold"])
 def test_piqp_zero_hessian_public_lp_accuracy(name):
     import piqp
     problem = benchmark.load_problem(Path(__file__).parent / "data" / f"{name}.mps")
