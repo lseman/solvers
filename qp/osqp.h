@@ -1211,7 +1211,16 @@ class sparse_osqp_solver {
         slu.factorize(KKT);
         if (slu.info() != Eigen::Success) return;
 
-        Vec sol = slu.solve(rhs);
+        // Center regularization on the ADMM iterate. A rank-deficient active
+        // system has unconstrained directions; centering at zero can move an
+        // otherwise accurate iterate across inactive bounds on degenerate LPs.
+        Vec centered_rhs = rhs;
+        centered_rhs.head(n) += delta * out.x;
+        for (int i = 0; i < nL; ++i)
+            centered_rhs[offL + i] -= delta * out.y[Ls[i]] * lower_norms[i];
+        for (int i = 0; i < nU; ++i)
+            centered_rhs[offU + i] -= delta * out.y[Us[i]] * upper_norms[i];
+        Vec sol = slu.solve(centered_rhs);
         if (slu.info() != Eigen::Success || !sol.allFinite()) return;
 
         // Factor the regularized system, but refine against the original
@@ -1238,15 +1247,26 @@ class sparse_osqp_solver {
 
         Vec xhat = sol.head(n);
         Vec yhat = Vec::Zero(m);
+        // Redundant active rows can give zero multipliers either sign at
+        // roundoff. Remove only that noise in the normalized KKT coordinates;
+        // the final primal/dual residual checks still validate the result.
+        const Scalar dual_roundoff = 32 * std::numeric_limits<Scalar>::epsilon() *
+                                    std::max(Scalar(1), inf_norm(sol.tail(nL + nU)));
         for (int i = 0; i < nL; ++i) {
             const int row = Ls[i];
+            if (l[row] != u[row] && sol[offL + i] > 0) {
+                if (sol[offL + i] > dual_roundoff) return;
+                sol[offL + i] = 0.;
+            }
             yhat[row] = sol[offL + i] / lower_norms[i];
-            if (l[row] != u[row] && yhat[row] > 0) return;
         }
         for (int i = 0; i < nU; ++i) {
             const int row = Us[i];
+            if (l[row] != u[row] && sol[offU + i] < 0) {
+                if (-sol[offU + i] > dual_roundoff) return;
+                sol[offU + i] = 0.;
+            }
             yhat[row] = sol[offU + i] / upper_norms[i];
-            if (l[row] != u[row] && yhat[row] < 0) return;
         }
         Vec zhat = project_box(A * xhat, l, u);
         const Residuals r_pol = compute_residuals(P, A, xhat, zhat, q, yhat);

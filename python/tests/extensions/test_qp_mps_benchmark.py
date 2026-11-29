@@ -104,6 +104,28 @@ def test_qp_benchmark_serializes_failed_numerics():
     assert json.loads(json.dumps(value, allow_nan=False)) == dict(objective=None, residuals=dict(dual=None))
 
 
+@pytest.mark.parametrize("layout", ["csc", "dense"])
+@pytest.mark.parametrize("model", ["afiro", "adlittle"])
+def test_osqp_degenerate_polish_original_data_accuracy(layout, model):
+    import osqp
+    problem = benchmark.load_problem(Path(__file__).parent / "data" / f"{model}.mps")
+    reference = problem["reference"]
+    reference.run()
+    assert reference.getModelStatus() == benchmark.highspy.HighsModelStatus.kOptimal
+    settings = osqp.Settings()
+    settings.eps_abs = settings.eps_rel = 1e-8
+    settings.max_iter = 4000
+    P, C = problem["P"], problem["C"]
+    if layout == "dense":
+        P, C = P.toarray(), C.toarray()
+    result = osqp.solve(P, problem["q"], C, problem["lower"], problem["upper"], settings=settings)
+    assert result["status"] == "solved"
+    assert result["x_polish"] is not None
+    errors = benchmark.check_solution(problem, result, "osqp", reference.getObjectiveValue())
+    assert errors["finite"]
+    assert max(v for key, v in errors.items() if key.endswith("error")) <= 1e-7
+
+
 @pytest.mark.parametrize("name", ["afiro", "adlittle", "israel", "perold"])
 def test_piqp_zero_hessian_public_lp_accuracy(name):
     import piqp

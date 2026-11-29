@@ -79,4 +79,25 @@ int main() {
     settings.max_iter=0;
     auto zero=sosqp::sparse_osqp_solver(settings).solve(flat,c,tiny_row,lo,hi);
     if (zero.status!="max_iter_reached" || zero.iters!=0 || zero.x_polish) return EXIT_FAILURE;
+
+    // A flat direction of the active KKT system must retain the feasible ADMM
+    // point rather than jump toward zero through an inactive bound.
+    sosqp::SpMat flat2(2, 2), identity(2, 2);
+    identity.setIdentity();
+    sosqp::Vec objective(2), lb(2), ub(2), initial_x(2), initial_y(2);
+    objective << -1., 0.;
+    lb << -std::numeric_limits<double>::infinity(), 2.;
+    ub << 1., 3.;
+    initial_x << 1., 2.5;
+    initial_y << 1., 0.;
+    settings.max_iter = 10;
+    auto degenerate = sosqp::sparse_osqp_solver(settings).solve(
+        flat2, objective, identity, lb, ub, &initial_x, nullptr, &initial_y);
+    if (degenerate.status != "solved" || !degenerate.x_polish ||
+        std::abs(degenerate.x[0] - 1.) > 1e-10 ||
+        std::abs(degenerate.x[1] - 2.5) > 1e-10 ||
+        degenerate.res.pri_inf > 1e-12 || degenerate.res.dua_inf > 1e-10) {
+        std::cerr << "Polishing lost a feasible nullspace component\n";
+        return EXIT_FAILURE;
+    }
 }
