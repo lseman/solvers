@@ -160,11 +160,12 @@ void checkRowScaling() {
     }
 }
 
-// Place a four-column supernode across the 64-bit pending-word boundary.
+// Place each adaptive supernode width across the 64-bit pending-word boundary.
 // Swap two rows to force numerical pivoting. In the last column the second
 // U entry cancels exactly, while the third is already queued in the next word.
-void checkSupernodeUpdate() {
-    constexpr int n = 86, first = 62;
+void checkSupernodeUpdate(int width, int tail) {
+    constexpr int first = 62;
+    const int n = first + width + tail;
     for (bool broken_pattern : {false, true}) {
         klu::SparseCSC<int> a{n, {0}, {}, {}};
         std::vector<double> expected(n), b(n), bt(n);
@@ -173,10 +174,12 @@ void checkSupernodeUpdate() {
             for (int i = 0; i < n; ++i) {
                 const int row = i == first ? first + 2 : (i == first + 2 ? first : i);
                 double v = i == j ? 1. : 0.;
-                if (j >= first && j < first + 4 && i > j)
+                if (j >= first && j < first + width && i > j)
                     v = broken_pattern && j == first + 1 && i == n - 2 ? 0. : 0.125;
-                if (j == n - 1 && i >= first && i < first + 4)
+                if (j == n - 1 && i >= first && i < first + width)
                     v = i == first ? 1. : (i == first + 1 ? 0.125 : -0.25);
+                // Reach a packed column without reaching its panel head.
+                if (j == n - 2 && i == first + 2) v = 0.25;
                 if (v == 0.) continue;
                 a.Ai.push_back(row);
                 a.Ax.push_back(v);
@@ -308,7 +311,9 @@ void checkBlockTriangularAnalysis() {
 int main() {
     checkBlockTriangularAnalysis();
     checkSparsePivoting();
-    checkSupernodeUpdate();
+    checkSupernodeUpdate(4, 20);
+    checkSupernodeUpdate(8, 53);
+    checkSupernodeUpdate(16, 135);
     checkRowScaling();
     checkInputValidation();
     checkPivotedSystems();

@@ -3,6 +3,7 @@
 #include "linear_system/klu/klu.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstdint>
 #include <cmath>
@@ -102,6 +103,34 @@ LUResult lu_factorize_dense(int n,
     return result;
 }
 
+// The dense part of a supernode is column-major. Process independent rows
+// together, but retain the scalar FMA order within each row.
+using SparseColumn = std::vector< std::pair< int, double > >;
+
+template < int Width >
+void update_panel(const SparseColumn& tail, const double* panel, const double* u, double* x) {
+    constexpr size_t tile = 8;
+    const size_t stride = Width + tail.size();
+    size_t r = 0;
+    for (; r + tile <= tail.size(); r += tile) {
+        std::array< double, tile > values;
+        for (size_t i = 0; i < tile; ++i)
+            values[i] = x[tail[r + i].first];
+        for (int col = 0; col < Width; ++col) {
+            const double* src = panel + col * stride + Width + r;
+            for (size_t i = 0; i < tile; ++i)
+                values[i] = std::fma(-src[i], u[col], values[i]);
+        }
+        for (size_t i = 0; i < tile; ++i)
+            x[tail[r + i].first] = values[i];
+    }
+    for (; r < tail.size(); ++r) {
+        double& value = x[tail[r].first];
+        for (int col = 0; col < Width; ++col)
+            value = std::fma(-panel[col * stride + Width + r], u[col], value);
+    }
+}
+
 // Left-looking sparse LU. Keep workspace and L entries in the original
 // (symbolically ordered) row numbering so pivot swaps only change two indices.
 LUResult lu_factorize_sparse(int n,
@@ -143,13 +172,14 @@ LUResult lu_factorize_sparse(int n,
                 norms[i], static_cast< long double >(std::numeric_limits< double >::max())));
 
     std::fill(mark.begin(), mark.end(), -1);
-    std::vector< std::vector< std::pair< int, double > > > lower(n);
+    std::vector<SparseColumn> lower(n);
     // If a column's strict L pattern is contained in the previous one,
     // consecutive updates can reuse the already-discovered workspace rows.
     std::vector<int> last_lower(n, -1);
-    std::vector<char> nested(n, false), panel_start(n, false);
-    std::vector<int> offset(n);
-    std::vector<std::pair<int, double>> aligned;
+    std::vector<char> nested(n, false);
+    constexpr int max_width = 16;
+    std::vector<int> panel_width(n, 0);
+    std::vector<std::vector<double>> panels(n);
     int run = 0;
     // Queue one index per nonempty word. Nearby pivot rows share a heap
     // entry, with the lowest bit preserving the scalar elimination order.
@@ -199,49 +229,49 @@ LUResult lu_factorize_sparse(int n,
                 continue;
             result.Ui.push_back(k);
             result.Ux.push_back(u);
-            if (panel_start[k]) {
-                // The four pivot rows form a unit lower triangular block.
-                // Consume their U entries in scalar order, leaving zero for
-                // any queued pivot that will be visited again.
-                const auto& a = lower[k];
-                const auto& b = lower[k + 1];
-                const auto& c = lower[k + 2];
-                const auto& e = lower[k + 3];
+            const int width = panel_width[k];
+            if (width) {
+                const auto& tail = lower[k + width - 1];
+                const auto* panel = panels[k].data();
+                const size_t stride = width + tail.size();
                 if (previous != k - 1 || !nested[k])
-                    for (const auto& entry : e) touch(entry.first);
-                auto initial = [&](int col) {
-                    const int i = perm[col];
-                    return mark[i] == j ? x[i] : 0.;
-                };
-                auto take = [&](int col, double value) {
+                    for (const auto& entry : tail)
+                        touch(entry.first);
+
+                // Unit lower triangular solve for the pivot rows. Pivots
+                // queued in the next word will see a zero accumulator.
+                std::array< double, max_width > block;
+                block[0] = u;
+                for (int t = 1; t < width; ++t) {
+                    const int i = perm[k + t];
+                    block[t] = mark[i] == j ? x[i] : 0.;
+                    x[i] = 0.;
+                }
+                for (int t = 0; t < width; ++t) {
+                    const double value = block[t];
                     if (!std::isfinite(value))
                         throw std::runtime_error("KLU: nonfinite elimination update");
-                    if (value != 0.) {
-                        result.Ui.push_back(col);
+                    if (t && value != 0.) {
+                        result.Ui.push_back(k + t);
                         result.Ux.push_back(value);
                     }
-                    x[perm[col]] = 0.;
-                    return value;
-                };
-                const double u1 = take(k + 1, std::fma(-a[0].second, u, initial(k + 1)));
-                const double u2 = take(k + 2, std::fma(-b[0].second, u1,
-                    std::fma(-a[1].second, u, initial(k + 2))));
-                const double u3 = take(k + 3, std::fma(-c[0].second, u2,
-                    std::fma(-b[1].second, u1, std::fma(-a[2].second, u, initial(k + 3)))));
-                // Clear k+1 through k+3 in this word. Across a word boundary
-                // the zeroed workspace entries make queued pivots no-ops.
+                    for (int r = t + 1; r < width; ++r)
+                        block[r] = std::fma(-panel[t * stride + r], value, block[r]);
+                }
+                // Suppress the remaining panel pivots in this pending word.
                 if (!pending.empty() && pending.top() == word) {
-                    bits[word] &= ~(std::uint64_t{0b1110} << (k % 64));
-                    if (!bits[word]) pending.pop();
+                    const auto mask = (std::uint64_t{1} << width) - 1;
+                    bits[word] &= ~(mask << (k % 64));
+                    if (!bits[word])
+                        pending.pop();
                 }
-                for (size_t r = 0; r < e.size(); ++r) {
-                    double& v = x[e[r].first];
-                    v = std::fma(-a[r + 3].second, u, v);
-                    v = std::fma(-b[r + 2].second, u1, v);
-                    v = std::fma(-c[r + 1].second, u2, v);
-                    v = std::fma(-e[r].second, u3, v);
-                }
-                previous = k + 3;
+                if (width == max_width)
+                    update_panel< max_width >(tail, panel, block.data(), x.data());
+                else if (width == 8)
+                    update_panel< 8 >(tail, panel, block.data(), x.data());
+                else
+                    update_panel< 4 >(tail, panel, block.data(), x.data());
+                previous = k + width - 1;
                 continue;
             }
             if (previous == k - 1 && nested[k]) {
@@ -302,25 +332,33 @@ LUResult lu_factorize_sparse(int n,
             ++run;
         else
             run = 1;
-        // Keep short tails scalar to avoid paying for alignment on tiny blocks.
-        if (run == 4 && lower[j].size() >= 12) {
-            const int first = j - 3;
-            panel_start[first] = true;
-            // Align the three pivot entries followed by the common tail.
-            // Row labels are original indices, so later swaps preserve it.
-            for (int t = 1; t <= 3; ++t) offset[perm[first + t]] = t - 1;
-            int dest = 3;
-            for (const auto& entry : lower[j]) offset[entry.first] = dest++;
-            for (int col = first; col < j; ++col) {
-                auto& entries = lower[col];
-                aligned.resize(entries.size());
-                for (const auto& entry : entries)
-                    aligned[offset[entry.first] - (col - first)] = entry;
-                entries.swap(aligned);
+        // Wider panels amortize gathering the common tail on tall fronts.
+        // Only pack complete groups. Short, irregular or unfinished runs
+        // keep their sparse representation and use the scalar path.
+        const size_t rows = lower[j].size();
+        const int width = rows >= 128 ? max_width : rows >= 48 ? 8 : 4;
+        if (run >= width && rows >= 12) {
+            const int first = j + 1 - width;
+            panel_width[first] = width;
+            const size_t stride = rows + width;
+            auto& panel = panels[first];
+            panel.resize(stride * width);
+            // The current accumulator is dead. Reuse it to gather each
+            // column in the final pivot and common-tail order.
+            for (int t = 0; t < width; ++t) {
+                for (auto [i, value] : lower[first + t])
+                    x[i] = value;
+                double* dest = panel.data() + t * stride;
+                for (int r = t + 1; r < width; ++r)
+                    dest[r] = x[perm[first + r]];
+                size_t r = width;
+                for (const auto& entry : lower[j])
+                    dest[r++] = x[entry.first];
             }
             run = 0;
         }
     }
+    panels.clear();
     // The solve kernels expect strict L by final pivot row, sorted by column.
     for (const auto& col : lower)
         for (auto [i, l] : col)

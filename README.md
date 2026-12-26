@@ -48,8 +48,10 @@ All implementations emphasize numerical stability, cache-friendly memory layout,
   - Block Triangular Form (BTF) decomposition for SPICE-like matrices
   - AMD ordering within each diagonal block
   - Sparse LU factorization with partial pivoting
-  - Four-column supernodes share one update over matching lower-factor rows.
-    Short or irregular patterns use scalar elimination.
+  - Supernodes of 4, 8, or 16 columns share a dense update when the pivoted
+    columns have matching lower-factor rows. The kernel processes eight rows
+    at a time and preserves the scalar accumulation order. Short or irregular
+    patterns use scalar elimination.
   - For pivot tolerances below 0.01, KLU retries with full partial pivoting
     if elimination breaks down or a multiplier exceeds 100 in magnitude.
   - Designed for unsymmetric and structurally indefinite systems
@@ -125,6 +127,12 @@ auto num = solver.factorize(csc, sym);
 // Solve Ax = b
 std::vector<double> x = solver.solve(num, b);
 ```
+
+With the KLU extension on `PYTHONPATH`, run
+`python examples/benchmark_klu_sparse.py --family blocks --refactor --repeats 9`
+to time numeric refactorization of five dense diagonal blocks. The benchmark
+checks the solution outside the timed interval and verifies symbolic reuse.
+Omit `--refactor` for end-to-end timings or use `--reuse` for repeated solves.
 
 ### Example: LDLᵀ Factorization
 
