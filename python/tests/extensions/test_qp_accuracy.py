@@ -923,3 +923,35 @@ def test_osqp_large_representable_quadratic_still_converges():
     np.testing.assert_allclose(result["x"], [1.], rtol=0, atol=1e-4)
     assert np.isfinite(result["obj_val"])
     assert result["obj_val"] / 1e308 == pytest.approx(-.5, abs=1e-8)
+
+
+@pytest.mark.parametrize("explicit_zeros", [False, True])
+def test_osqp_scaled_lp_penalty_updates(explicit_zeros):
+    import scipy.sparse as sp
+    osqp = pytest.importorskip("osqp")
+    # Construct an optimal vertex and signed multipliers. With frequent rho
+    # changes this seed exhausted the default budget on a flat objective.
+    rng = np.random.default_rng(205)
+    n, m = 20, 35
+    A = rng.normal(size=(m, n))
+    x = rng.normal(size=n)
+    y = rng.uniform(-1., 1., m)
+    y[n:] = 0.
+    q = -A.T @ y
+    lo = A @ x - np.where(y < 0., 0., 1.)
+    hi = A @ x + np.where(y > 0., 0., 1.)
+    scale = 10. ** rng.uniform(-1., 1., m)
+    P = sp.csc_matrix((n, n))
+    if explicit_zeros:
+        P = sp.eye(n, format="csc")
+        P.data.fill(0.)
+    cfg = osqp.Settings()
+    cfg.eps_abs = cfg.eps_rel = 1e-8
+    result = osqp.solve(P, q, sp.csc_matrix(A * scale[:, None]),
+                        lo * scale, hi * scale, settings=cfg)
+    assert result["status"] == "solved"
+    values = A @ result["x"]
+    dual = result["y"] * scale
+    assert np.max(np.maximum(lo - values, values - hi)) < 1e-7
+    assert np.linalg.norm(q + A.T @ dual, np.inf) < 1e-7
+    assert abs(q @ (result["x"] - x)) < 1e-7

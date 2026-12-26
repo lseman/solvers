@@ -212,7 +212,7 @@ endif()
 
 if(BUILD_PYTHON)
     if(BUILD_OSPQ)
-        nanobind_add_module(osqp_ext python/bindings/optimization/osqp_ext.cpp)
+        nanobind_add_module(osqp_ext NOMINSIZE python/bindings/optimization/osqp_ext.cpp)
         target_link_libraries(osqp_ext PRIVATE solvers_eigen)
         set_target_properties(
             osqp_ext

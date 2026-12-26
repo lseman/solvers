@@ -90,9 +90,11 @@ def test_atwood0_original_data_accuracy(backend):
         result = module.solve(problem["P"], problem["q"], A=problem["A"], b=problem["b"],
                               G=problem["G"], h=problem["h"], settings=settings)
     else:
-        settings.max_iter = 4000
+        settings.max_iter = 1000
         result = module.solve(problem["P"], problem["q"], problem["C"], problem["lower"],
                               problem["upper"], settings=settings)
+        assert result["iters"] < settings.max_iter
+        assert result["x_polish"] is not None
     assert result["status"] == "solved"
     errors = benchmark.check_solution(problem, result, backend, reference.getObjectiveValue())
     assert errors["finite"]
@@ -114,12 +116,13 @@ def test_osqp_degenerate_polish_original_data_accuracy(layout, model):
     assert reference.getModelStatus() == benchmark.highspy.HighsModelStatus.kOptimal
     settings = osqp.Settings()
     settings.eps_abs = settings.eps_rel = 1e-8
-    settings.max_iter = 4000
+    settings.max_iter = 4000 if model == "adlittle" else 500
     P, C = problem["P"], problem["C"]
     if layout == "dense":
         P, C = P.toarray(), C.toarray()
     result = osqp.solve(P, problem["q"], C, problem["lower"], problem["upper"], settings=settings)
     assert result["status"] == "solved"
+    assert result["iters"] < settings.max_iter
     assert result["x_polish"] is not None
     errors = benchmark.check_solution(problem, result, "osqp", reference.getObjectiveValue())
     assert errors["finite"]
@@ -202,3 +205,21 @@ def test_piqp_public_linear_programs(model, layout):
     assert errors["finite"]
     assert max(v for key, v in errors.items() if key.endswith("error")) <= 1e-7
     assert result["max_augmented_backward_error"] <= 1e-10
+
+
+def test_osqp_rejected_early_polish_preserves_admm():
+    import osqp
+    problem = benchmark.load_problem(Path(__file__).parent / "data/adlittle.mps")
+    settings = osqp.Settings()
+    settings.eps_abs = settings.eps_rel = 1e-8
+    settings.max_iter = 250
+    results = []
+    for enabled in (False, True):
+        settings.polish = enabled
+        result = osqp.solve(problem["P"], problem["q"], problem["C"],
+                            problem["lower"], problem["upper"], settings=settings)
+        assert result["status"] == "max_iter_reached"
+        assert result["x_polish"] is None
+        results.append(result)
+    for key in ("x", "y", "z"):
+        np.testing.assert_array_equal(results[0][key], results[1][key])

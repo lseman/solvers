@@ -526,11 +526,14 @@ class sparse_osqp_solver {
             throw std::invalid_argument("l,u dim mismatch");
         if (!q.allFinite())
             throw std::invalid_argument("OSQP: objective must be finite");
+        bool linear_objective = true;
         for (const SpMat* matrix : {&P, &A}) {
             for (int j = 0; j < matrix->outerSize(); ++j)
-                for (SpMat::InnerIterator it(*matrix, j); it; ++it)
+                for (SpMat::InnerIterator it(*matrix, j); it; ++it) {
                     if (!std::isfinite(it.value()))
                         throw std::invalid_argument("OSQP: matrix entries must be finite");
+                    if (matrix == &P && it.value() != 0.) linear_objective = false;
+                }
         }
         for (int i = 0; i < m; ++i) {
             if (std::isnan(l[i]) || std::isnan(u[i]) || l[i] > u[i] ||
@@ -722,7 +725,12 @@ class sparse_osqp_solver {
         bool primal_inf_flag = false, dual_inf_flag = false;
         Vec dy_cert, dx_cert;
 
-        // Stagnation trackers (for restoration)
+        // Geometric spacing bounds the number of speculative factorizations.
+        long long next_polish = 100;
+        // LP iterates can oscillate along flat faces. Give a penalty change
+        // time to settle before rebalancing, independently of stopping checks.
+        const int rho_interval = linear_objective ? 50 : cfg.check_every;
+        long long next_rho_check = 0;
 
         constexpr Scalar kRhoFloor = 1e-30;
 
@@ -946,8 +954,27 @@ class sparse_osqp_solver {
                 return out;
             }
 
+            // ADMM can identify the optimal face well before residual convergence.
+            // Work on an original-space copy so a rejected solve cannot alter ADMM.
+            if (cfg.polish && m > 0 && k + 1 >= next_polish && k + 1 < cfg.max_iter) {
+                next_polish *= 2;
+                Result trial;
+                trial.x = xbar;
+                trial.z = zbar;
+                trial.y = ybar;
+                map_solution_from_scaled(S, trial.x, trial.z, trial.y);
+                trial.res = compute_residuals(P, A, trial.x, trial.z, q, trial.y);
+                try_polish(trial, P, q, A, l, u, !linear_objective);
+                if (trial.x_polish) {
+                    trial.status = "solved";
+                    trial.iters = k + 1;
+                    return finalize(trial, P, A, q);
+                }
+            }
+
             // ---- Adaptive rho (global rescale). Cheap refactor with NEFast.
-            if (cfg.adaptive_rho && m > 0) {
+            if (cfg.adaptive_rho && m > 0 && k >= next_rho_check) {
+                next_rho_check = static_cast<long long>(k) + rho_interval;
                 Scalar npri = 0.0, ndua = 0.0;
 
                 if (S.enabled && cfg.check_unscaled) {
@@ -1054,11 +1081,9 @@ class sparse_osqp_solver {
         return out;
     }
 
-    // -------- Polishing: quasi-definite KKT with delta, solve via SparseLU +
-    // refinement
     // -------- Polishing: reduced KKT with active-set detection + refinement
     void try_polish(Result& out, const SpMat& P, const Vec& q, const SpMat& A,
-                    const Vec& l, const Vec& u) const {
+                    const Vec& l, const Vec& u, bool retry_missed_bounds = false) const {
         const int n = int(P.rows());
         const int m = int(A.rows());
         if (m == 0) return;
@@ -1098,12 +1123,26 @@ class sparse_osqp_solver {
 
         if (L.empty() && U.empty()) return;  // nothing to polish
 
+        // Correct a few misclassified constraints on speculative solves only.
+        // Each retry is centered on the unchanged ADMM iterate.
+        // Without curvature the reduced solution can be arbitrary along a
+        // nullspace, so its violated bounds are unreliable working-set guesses.
+        const int attempts = retry_missed_bounds ? 4 : 1;
+        for (int i = 0; i < attempts; ++i)
+            if (!polish_face(out, P, q, A, l, u, L, U)) break;
+    }
+
+    // Return true only when the working set changed and warrants another solve.
+    bool polish_face(Result& out, const SpMat& P, const Vec& q, const SpMat& A,
+                     const Vec& l, const Vec& u, std::vector<int>& Ls,
+                     std::vector<int>& Us) const {
+        const int n = int(P.rows());
+        const int m = int(A.rows());
         // ---- Helper: take selected rows from A (keeps sparse structure)
         auto take_rows = [&](const SpMat& Mx,
                              const std::vector<int>& idx) -> SpMat {
             if (idx.empty()) return SpMat(0, Mx.cols());
-            std::vector<int> sorted = idx;
-            std::sort(sorted.begin(), sorted.end());
+            const auto& sorted = idx;
             SpMat R(int(sorted.size()), Mx.cols());
             std::vector<Triplet> T;
             T.reserve(size_t(Mx.nonZeros()) * 1u);  // rough upper bound
@@ -1124,7 +1163,6 @@ class sparse_osqp_solver {
         };
 
         // ---- Build reduced KKT
-        std::vector<int> Ls = L, Us = U;
         std::sort(Ls.begin(), Ls.end());
         std::sort(Us.begin(), Us.end());
         SpMat AL = take_rows(A, Ls);
@@ -1209,7 +1247,7 @@ class sparse_osqp_solver {
         Eigen::SparseLU<SpMat> slu;
         slu.analyzePattern(KKT);
         slu.factorize(KKT);
-        if (slu.info() != Eigen::Success) return;
+        if (slu.info() != Eigen::Success) return false;
 
         // Center regularization on the ADMM iterate. A rank-deficient active
         // system has unconstrained directions; centering at zero can move an
@@ -1221,7 +1259,7 @@ class sparse_osqp_solver {
         for (int i = 0; i < nU; ++i)
             centered_rhs[offU + i] -= delta * out.y[Us[i]] * upper_norms[i];
         Vec sol = slu.solve(centered_rhs);
-        if (slu.info() != Eigen::Success || !sol.allFinite()) return;
+        if (slu.info() != Eigen::Success || !sol.allFinite()) return false;
 
         // Factor the regularized system, but refine against the original
         // KKT equations so delta does not bias the polished solution.
@@ -1233,7 +1271,7 @@ class sparse_osqp_solver {
         };
         Vec residual = original_residual(sol);
         for (int t = 0; t < cfg_.polish_refine_steps; ++t) {
-            if (!residual.allFinite()) return;
+            if (!residual.allFinite()) return false;
             const Scalar before = inf_norm(residual);
             if (before <= 1e-12) break;
             Vec correction = slu.solve(residual);
@@ -1246,6 +1284,11 @@ class sparse_osqp_solver {
         }
 
         Vec xhat = sol.head(n);
+        const Vec ax = A * xhat;
+        if (!ax.allFinite()) return false;
+        const Vec zhat = project_box(ax, l, u);
+        const Scalar eps = cfg_.eps_abs + cfg_.eps_rel *
+            std::max(inf_norm(ax), inf_norm(zhat));
         Vec yhat = Vec::Zero(m);
         // Redundant active rows can give zero multipliers either sign at
         // roundoff. Remove only that noise in the normalized KKT coordinates;
@@ -1255,7 +1298,7 @@ class sparse_osqp_solver {
         for (int i = 0; i < nL; ++i) {
             const int row = Ls[i];
             if (l[row] != u[row] && sol[offL + i] > 0) {
-                if (sol[offL + i] > dual_roundoff) return;
+                if (sol[offL + i] > dual_roundoff) return false;
                 sol[offL + i] = 0.;
             }
             yhat[row] = sol[offL + i] / lower_norms[i];
@@ -1263,12 +1306,24 @@ class sparse_osqp_solver {
         for (int i = 0; i < nU; ++i) {
             const int row = Us[i];
             if (l[row] != u[row] && sol[offU + i] < 0) {
-                if (-sol[offU + i] > dual_roundoff) return;
+                if (-sol[offU + i] > dual_roundoff) return false;
                 sol[offU + i] = 0.;
             }
             yhat[row] = sol[offU + i] / upper_norms[i];
         }
-        Vec zhat = project_box(A * xhat, l, u);
+        Eigen::Index row;
+        if ((ax - zhat).cwiseAbs().maxCoeff(&row) > eps) {
+            if (std::binary_search(Ls.begin(), Ls.end(), row) ||
+                std::binary_search(Us.begin(), Us.end(), row)) return false;
+            (ax[row] < zhat[row] ? Ls : Us).push_back(int(row));
+            return true;
+        }
+        // Projection alone cannot detect a multiplier on an interior row.
+        for (int i : Ls)
+            if (std::abs(ax[i] - l[i]) > eps) return false;
+        for (int i : Us)
+            if (std::abs(ax[i] - u[i]) > eps) return false;
+
         const Residuals r_pol = compute_residuals(P, A, xhat, zhat, q, yhat);
         const Termination t_pol = compute_thresholds(P, A, xhat, zhat, q, yhat, cfg_);
         const Scalar obj_pol = 0.5 * xhat.dot(P * xhat) + q.dot(xhat);
@@ -1287,6 +1342,7 @@ class sparse_osqp_solver {
             out.obj_val = obj_pol;
             out.x_polish = xhat;
         }
+        return false;
     }
 
     // -------- box projection --------
