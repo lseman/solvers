@@ -254,10 +254,10 @@ def test_shell_independent_residual_stagnation(shell_problem, solver_type, layou
     matrix = matrix.tocsr() if layout == "csr" else matrix.toarray()
     solver = benchmark.ipm.ip_solver()
     solver.set_solver_type(solver_type)
-    solver.max_iter = 250
+    solver.max_iter = 100
     result = solver.solve(matrix, problem["rhs"], problem["cost"], problem["lower"],
                           problem["upper"], problem["senses"], 1e-9)
-    assert result.status == "solved" and result.iterations < 250
+    assert result.status == "solved" and result.iterations < 100
     x = np.asarray(result.x)
     assert np.isfinite(x).all()
     _, row_error = benchmark.bound_errors(problem["matrix"] @ x,
@@ -284,10 +284,10 @@ def test_perold_equilibrated_kkt_fallback(perold_problem, solver_type):
     problem, optimum = perold_problem
     solver = benchmark.ipm.ip_solver()
     solver.set_solver_type(solver_type)
-    solver.max_iter = 250
+    solver.max_iter = 100
     result = solver.solve(problem["solve_matrix"], problem["rhs"], problem["cost"],
                           problem["lower"], problem["upper"], problem["senses"], 1e-9)
-    assert result.status == "solved" and result.iterations < 250
+    assert result.status == "solved" and result.iterations < 100
     assert result.linear_fallbacks >= 0
     assert result.linear_fallback_solves >= result.linear_fallbacks
     assert 0. <= result.max_linear_error <= 1e-10

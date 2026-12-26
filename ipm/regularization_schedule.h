@@ -20,7 +20,7 @@ class RegularizationSchedule {
             } else if (merit[i] < 0.5 * best_[i]) {
                 best_[i] = merit[i];
                 age_[i] = 0;
-            } else if (++age_[i] >= 32) {
+            } else if (++age_[i] >= stall_window) {
                 stalled = true;
             }
         }
@@ -32,6 +32,9 @@ class RegularizationSchedule {
         return floor_;
     }
   private:
+    // Require a factor-of-two improvement within four Newton updates.
+    // Longer plateaus can leave the dual residual dominated by the floor.
+    static constexpr int stall_window = 4;
     double floor_ = std::sqrt(std::numeric_limits< double >::epsilon());
     std::array< double, 4 > best_{std::numeric_limits< double >::infinity(),
                                 std::numeric_limits< double >::infinity(),
