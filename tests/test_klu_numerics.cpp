@@ -160,6 +160,46 @@ void checkRowScaling() {
     }
 }
 
+// Place a four-column supernode across the 64-bit pending-word boundary.
+// Swap two rows to force numerical pivoting. In the last column the second
+// U entry cancels exactly, while the third is already queued in the next word.
+void checkSupernodeUpdate() {
+    constexpr int n = 86, first = 62;
+    for (bool broken_pattern : {false, true}) {
+        klu::SparseCSC<int> a{n, {0}, {}, {}};
+        std::vector<double> expected(n), b(n), bt(n);
+        for (int i = 0; i < n; ++i) expected[i] = 1. + i / 32.;
+        for (int j = 0; j < n; ++j) {
+            for (int i = 0; i < n; ++i) {
+                const int row = i == first ? first + 2 : (i == first + 2 ? first : i);
+                double v = i == j ? 1. : 0.;
+                if (j >= first && j < first + 4 && i > j)
+                    v = broken_pattern && j == first + 1 && i == n - 2 ? 0. : 0.125;
+                if (j == n - 1 && i >= first && i < first + 4)
+                    v = i == first ? 1. : (i == first + 1 ? 0.125 : -0.25);
+                if (v == 0.) continue;
+                a.Ai.push_back(row);
+                a.Ax.push_back(v);
+                b[row] += v * expected[j];
+                bt[j] += v * expected[row];
+            }
+            a.Ap.push_back(static_cast<int>(a.Ai.size()));
+        }
+        klu::Solver solver;
+        solver.setRowScaling(0);
+        solver.setPivotTolerance(1.);
+        auto sym = solver.analyze(a);
+        for (int j = 0; j < n; ++j) sym.Q[j] = j;
+        const auto factors = solver.factorize(a, sym);
+        const auto x = solver.solve(factors, b);
+        const auto xt = solver.tsolve(factors, bt);
+        for (int i = 0; i < n; ++i)
+            if (!(std::abs(x[i] - expected[i]) < 1e-12 &&
+                  std::abs(xt[i] - expected[i]) < 1e-12))
+                std::exit(EXIT_FAILURE);
+    }
+}
+
 void checkSparsePivoting() {
     constexpr int n = 24;
     klu::SparseCSC< int > a;
@@ -268,6 +308,7 @@ void checkBlockTriangularAnalysis() {
 int main() {
     checkBlockTriangularAnalysis();
     checkSparsePivoting();
+    checkSupernodeUpdate();
     checkRowScaling();
     checkInputValidation();
     checkPivotedSystems();

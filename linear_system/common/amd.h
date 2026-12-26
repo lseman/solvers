@@ -150,10 +150,12 @@ class AMDReorderingArray {
     // Main API: permutation p[new] = old
     std::vector< i32 > amd_order(const CSR& A, bool symmetrize = true) {
         validate_csr_(A);
-        CSR Awork = symmetrize ? A.strict_upper_union_transpose() : A;
+        // The adjacency builder inserts both orientations and deduplicates
+        // each row. A separate upper-union pass would repeat that work.
+        (void)symmetrize;
         stats_dense_ = 0;
         stats_coalesced_ = 0;
-        perm_ = approximate_minimum_degree_order_(Awork, dense_cutoff_, &stats_coalesced_,
+        perm_ = approximate_minimum_degree_order_(A, dense_cutoff_, &stats_coalesced_,
                                                   &stats_dense_);
         return perm_;
     }
@@ -256,19 +258,14 @@ class AMDReorderingArray {
         std::unordered_map< uint64_t, std::vector< i32 > > groups_by_hash;
         groups_by_hash.reserve(static_cast< size_t >(n) * 2);
         std::vector< std::vector< i32 > > group_members;
-        std::vector< std::vector< i32 > > group_patterns;
         std::vector< i32 > vertex_group(static_cast< size_t >(n), -1);
-        std::vector< i32 > pattern;
         for (i32 v = 0; v < n; ++v) {
-            pattern.assign(adj[static_cast< size_t >(v)].begin(),
-                           adj[static_cast< size_t >(v)].end());
-            std::sort(pattern.begin(), pattern.end());
-
+            const auto& pattern = adj[v];
             const uint64_t h = hash_pattern_(pattern);
             i32 g = -1;
             auto& bucket = groups_by_hash[h];
             for (i32 candidate : bucket) {
-                if (group_patterns[static_cast< size_t >(candidate)] == pattern) {
+                if (adj[group_members[candidate].front()] == pattern) {
                     g = candidate;
                     break;
                 }
@@ -277,7 +274,6 @@ class AMDReorderingArray {
                 g = static_cast< i32 >(group_members.size());
                 bucket.push_back(g);
                 group_members.push_back({});
-                group_patterns.push_back(pattern);
             }
             vertex_group[static_cast< size_t >(v)] = g;
             group_members[static_cast< size_t >(g)].push_back(v);
@@ -287,24 +283,22 @@ class AMDReorderingArray {
         std::vector< i32 > weight(static_cast< size_t >(ng), 0);
         for (i32 g = 0; g < ng; ++g) {
             auto& members = group_members[static_cast< size_t >(g)];
-            std::sort(members.begin(), members.end());
             weight[static_cast< size_t >(g)] = static_cast< i32 >(members.size());
         }
         if (coalesced_out)
             *coalesced_out = n - ng;
 
-        std::vector< std::unordered_set< i32 > > gadj(static_cast< size_t >(ng));
+        // Identical neighborhoods share one representative. Group IDs
+        // follow the first member, so compaction never overwrites a later row.
         for (i32 g = 0; g < ng; ++g) {
-            gadj[static_cast< size_t >(g)].reserve(group_patterns[static_cast< size_t >(g)].size());
+            const i32 representative = group_members[g].front();
+            if (representative != g) adj[g] = std::move(adj[representative]);
+            if (ng == n) continue;
+            for (i32& neighbor : adj[g]) neighbor = vertex_group[neighbor];
+            std::sort(adj[g].begin(), adj[g].end());
+            dedup_sorted_inplace(adj[g]);
         }
-        for (i32 v = 0; v < n; ++v) {
-            const i32 gv = vertex_group[static_cast< size_t >(v)];
-            for (i32 u : adj[static_cast< size_t >(v)]) {
-                const i32 gu = vertex_group[static_cast< size_t >(u)];
-                if (gv != gu)
-                    gadj[static_cast< size_t >(gv)].insert(gu);
-            }
-        }
+        auto& gadj = adj;
 
         std::vector< i32 > initial_degree(static_cast< size_t >(ng), 0);
         std::vector< i32 > degree(static_cast< size_t >(ng), 0);
@@ -365,7 +359,14 @@ class AMDReorderingArray {
         std::vector< i32 > perm;
         perm.reserve(static_cast< size_t >(n));
         std::vector< i32 > nbrs;
+        // Neighbors of an eliminated pivot form a clique. Equal nonnegative
+        // tags certify an existing edge until one endpoint is eliminated.
+        std::vector< i32 > clique(ng, -1);
+        std::vector< i32 > seen(ng, -1);
 
+        // A queued lower bound stays valid when fill raises a degree.
+        // Refresh it only at the top, or when the true degree drops below it.
+        auto queued = degree;
         while (active_groups > 0) {
             i32 best = -1;
             while (!heap.empty()) {
@@ -374,10 +375,12 @@ class AMDReorderingArray {
                 const size_t g = static_cast< size_t >(top.vertex);
                 if (!active[g] || dense[g])
                     continue;
-                if (top.degree != degree[g])
+                if (top.degree != queued[g]) continue;
+                if (queued[g] != degree[g]) {
+                    queued[g] = degree[g];
+                    heap.push({degree[g], initial_degree[g], top.vertex});
                     continue;
-                if (top.initial_degree != initial_degree[g])
-                    continue;
+                }
                 best = top.vertex;
                 break;
             }
@@ -410,35 +413,55 @@ class AMDReorderingArray {
             for (i32 u : gadj[static_cast< size_t >(best)])
                 if (active[static_cast< size_t >(u)])
                     nbrs.push_back(u);
-            std::sort(nbrs.begin(), nbrs.end());
 
             for (i32 member : group_members[static_cast< size_t >(best)])
                 perm.push_back(member);
             active[static_cast< size_t >(best)] = 0;
             --active_groups;
 
-            for (i32 u : nbrs) {
-                auto& au = gadj[static_cast< size_t >(u)];
-                if (au.erase(best) != 0) {
-                    degree[static_cast< size_t >(u)] -= weight[static_cast< size_t >(best)];
+            const bool complete = nbrs.size() < 2 ||
+                (clique[nbrs.front()] >= 0 &&
+                 std::all_of(nbrs.begin(), nbrs.end(), [&](i32 u) {
+                     return clique[u] == clique[nbrs.front()];
+                 }));
+            for (i32 u : nbrs)
+                degree[u] -= weight[best];
+            if (!complete) {
+                // Scan smaller rows first so a high-degree hub need not be
+                // traversed every time one of its low-degree neighbors goes.
+                std::sort(nbrs.begin(), nbrs.end(), [&](i32 u, i32 v) {
+                    return gadj[u].size() < gadj[v].size();
+                });
+                for (size_t a = 0; a + 1 < nbrs.size(); ++a) {
+                    const i32 u = nbrs[a];
+                    auto& row = gadj[u];
+                    size_t kept = 0;
+                    for (i32 v : row) {
+                        if (active[v]) {
+                            seen[v] = u;
+                            row[kept++] = v;
+                        }
+                    }
+                    row.resize(kept);
+                    // A previous mark for u also certifies an edge: edges
+                    // between active endpoints are never removed.
+                    for (size_t b = a + 1; b < nbrs.size(); ++b) {
+                        const i32 v = nbrs[b];
+                        if (seen[v] == u)
+                            continue;
+                        row.push_back(v);
+                        gadj[v].push_back(u);
+                        degree[u] += weight[v];
+                        degree[v] += weight[u];
+                    }
                 }
             }
-            for (size_t a = 0; a < nbrs.size(); ++a) {
-                const i32 u = nbrs[a];
-                for (size_t b = a + 1; b < nbrs.size(); ++b) {
-                    const i32 v = nbrs[b];
-                    auto inserted_uv = gadj[static_cast< size_t >(u)].insert(v);
-                    auto inserted_vu = gadj[static_cast< size_t >(v)].insert(u);
-                    if (inserted_uv.second)
-                        degree[static_cast< size_t >(u)] += weight[static_cast< size_t >(v)];
-                    if (inserted_vu.second)
-                        degree[static_cast< size_t >(v)] += weight[static_cast< size_t >(u)];
-                }
-            }
             for (i32 u : nbrs) {
-                if (!dense[static_cast< size_t >(u)])
-                    heap.push({degree[static_cast< size_t >(u)],
-                               initial_degree[static_cast< size_t >(u)], u});
+                clique[u] = best;
+                if (!dense[u] && degree[u] < queued[u]) {
+                    queued[u] = degree[u];
+                    heap.push({degree[u], initial_degree[u], u});
+                }
             }
             gadj[static_cast< size_t >(best)].clear();
         }

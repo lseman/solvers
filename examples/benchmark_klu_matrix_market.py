@@ -12,11 +12,14 @@ import numpy as np
 import scipy
 import scipy.io as io
 import scipy.sparse as sp
-from scipy.sparse.linalg import spsolve
+from scipy.sparse.linalg import splu
 
 SOURCES = {
-    "arc130.mtx.gz": "https://math.nist.gov/pub/MatrixMarket2/Harwell-Boeing/smtape/arc130.mtx.gz",
-    "1138_bus.mtx.gz": "https://math.nist.gov/pub/MatrixMarket2/Harwell-Boeing/psadmit/1138_bus.mtx.gz",
+    f"{name}.mtx.gz": f"https://math.nist.gov/pub/MatrixMarket2/Harwell-Boeing/{group}/{name}.mtx.gz"
+    for group, name in [
+        ("smtape", "arc130"), ("psadmit", "1138_bus"), ("psadmit", "494_bus"),
+        ("bcsstruc2", "bcsstk14"), ("sherman", "sherman3"), ("sherman", "sherman5"),
+    ]
 }
 
 
@@ -56,10 +59,15 @@ def main():
             for transpose in (False, True):
                 operator = A.T.tocsc() if transpose else A
                 rhs = operator @ expected
-                reference = spsolve(operator, rhs)
+                # Both solvers factor the same A even for transposed solves.
+                trans = "T" if transpose else "N"
+                reference_samples = []
                 samples = []
                 worst_backward = worst_solution = worst_reference_difference = 0.
                 for _ in range(args.repeats):
+                    start = perf_counter()
+                    reference = splu(A).solve(rhs, trans=trans)
+                    reference_samples.append(perf_counter() - start)
                     start = perf_counter()
                     if args.solver == "klu":
                         result = module.solve(A, rhs, transpose=transpose, refine_steps=args.refine_steps)
@@ -95,6 +103,8 @@ def main():
                               "stored_factor_nnz": factor_nnz,
                               "rhs": rhs_name, "transpose": transpose, "samples_sec": samples,
                               "median_end_to_end_sec": statistics.median(samples),
+                              "superlu_samples_sec": reference_samples,
+                              "superlu_median_sec": statistics.median(reference_samples),
                               "max_componentwise_backward_error": worst_backward,
                               "max_relative_solution_error": worst_solution,
                               "max_relative_difference_from_scipy": worst_reference_difference})

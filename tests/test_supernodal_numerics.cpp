@@ -43,6 +43,15 @@ int main() {
             auto x = supernodal::solveEigen(solver, rhs);
             if ((sparse * x - rhs).norm() / rhs.norm() > 1e-12)
                 return EXIT_FAILURE;
+
+            // Reuse the symbolic structure after changing the diagonal.
+            // This also exercises rectangular fronts with reused workspaces.
+            auto changed = sparse;
+            changed.diagonal().array() += 0.5;
+            solver.refactorizeSamePattern(supernodal::eigen_to_csc<double, int>(changed));
+            const auto updated = supernodal::solveEigen(solver, rhs);
+            if (!updated.allFinite() || (changed * updated - rhs).norm() / rhs.norm() > 1e-12)
+                return EXIT_FAILURE;
         }
     }
     int frontal_cases = 0;
