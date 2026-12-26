@@ -25,7 +25,7 @@ violations at most `1e-9` in original units and checks the reference objective.
 - Dimensions read by HiGHS: 536 rows and 1,775 columns.
 
 This fixture reproduces a stalled dual residual hidden by progress in the gap.
-The simplicial, supernodal, and frontal regressions retain a 250-update budget.
+The simplicial, supernodal, and frontal regressions use a 100-update budget.
 
 `perold.mps` is the unmodified PEROLD continuous LP from the same collection:
 
@@ -34,7 +34,7 @@ The simplicial, supernodal, and frontal regressions retain a 250-update budget.
 - Dimensions read by HiGHS: 625 rows, 1,376 columns, 6,018 matrix nonzeros.
 
 This fixture reproduces inaccurate late KKT solves despite pivoted LU. The
-regression requires dyadic equilibration to solve within 250 accepted updates,
+regression requires dyadic equilibration to solve within 100 accepted updates,
 checking the original rows, bounds, and independently computed objective.
 
 `refinery.mps` is the unmodified REFINERY continuous LP from the same collection:

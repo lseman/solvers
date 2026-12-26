@@ -49,10 +49,10 @@ void checkRegularizationSchedule() {
     ipm::RegularizationSchedule schedule;
     const double initial = schedule.floor();
     // A shrinking large primal/gap residual must not hide a stuck dual residual.
-    for (int i = 0; i < 33; ++i) {
+    for (int i = 0; i < 5; ++i) {
         const double floor = schedule.observe(
             {std::scalbn(1e12,-i),1e-3,std::scalbn(1e8,-i),0.},required);
-        if (floor != (i < 32 ? initial : 0.1*initial)) std::exit(EXIT_FAILURE);
+        if (floor != (i < 4 ? initial : 0.1*initial)) std::exit(EXIT_FAILURE);
     }
     ipm::RegularizationSchedule satisfied;
     for (int i = 0; i < 100; ++i)
@@ -61,7 +61,7 @@ void checkRegularizationSchedule() {
             std::exit(EXIT_FAILURE);
     // Unsatisfied original-coordinate recovery remains a separate condition.
     ipm::RegularizationSchedule recovery;
-    for (int i = 0; i < 33; ++i) recovery.observe({1e-12,1e-12,1e-12,1.},required);
+    for (int i = 0; i < 5; ++i) recovery.observe({1e-12,1e-12,1e-12,1.},required);
     if (recovery.floor() != 0.1*initial) std::exit(EXIT_FAILURE);
     for (int i = 0; i < 1000; ++i) recovery.observe({1e-12,1e-12,1e-12,1.},required);
     if (recovery.floor() != 1e-14) std::exit(EXIT_FAILURE);

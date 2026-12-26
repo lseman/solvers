@@ -48,6 +48,10 @@ All implementations emphasize numerical stability, cache-friendly memory layout,
   - Block Triangular Form (BTF) decomposition for SPICE-like matrices
   - AMD ordering within each diagonal block
   - Sparse LU factorization with partial pivoting
+  - Four-column supernodes share one update over matching lower-factor rows.
+    Short or irregular patterns use scalar elimination.
+  - For pivot tolerances below 0.01, KLU retries with full partial pivoting
+    if elimination breaks down or a multiplier exceeds 100 in magnitude.
   - Designed for unsymmetric and structurally indefinite systems
   
 - **amd.h**: Approximate Minimum Degree reordering
@@ -282,8 +286,9 @@ AVX2 and AVX-512 branches are also compiled when the compiler supports them.
 Execute ISA-specific binaries only on compatible CPUs.
 
 The automatic backend heuristic combines symbolic intensity with square-front
-storage relative to retained panel storage. Tall, narrow fronts with more than
-fourfold storage expansion prefer simplicial elimination; required pivoting and
+area relative to retained panel area. Unpivoted supernodal updates compute only
+the pivot columns. Tall, narrow fronts with a ratio above four still prefer
+simplicial elimination; required pivoting and
 explicit storage modes retain the supernodal path. This is a structural estimate,
 so benchmark representative matrices and repeated-update workloads before
 selecting a backend for production.

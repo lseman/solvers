@@ -480,14 +480,15 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
                                     std::vector< double >& scaled_panel,
                                     std::vector< double >& product) {
         const Int trailing_size = F.rows - first;
+        const Int trailing_cols = F.cols - first;
         const Int panel_size = panel_end - panel_begin;
-        if (trailing_size <= 0 || panel_size <= 0)
+        if (trailing_cols <= 0 || panel_size <= 0)
             return;
 
 #if defined(LINSYS_HAS_BLAS)
         scaled_panel.resize(static_cast< size_t >(trailing_size) *
                             static_cast< size_t >(panel_size));
-        product.resize(static_cast< size_t >(trailing_size) *
+        product.resize(static_cast< size_t >(trailing_cols) *
                        static_cast< size_t >(trailing_size));
 
         for (Int k = 0; k < panel_size; ++k) {
@@ -498,11 +499,11 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
             }
         }
 
-        cblas_dgemm(CblasColMajor, CblasNoTrans, CblasTrans, trailing_size, trailing_size,
+        cblas_dgemm(CblasColMajor, CblasNoTrans, CblasTrans, trailing_size, trailing_cols,
                     panel_size, 1.0, scaled_panel.data(), trailing_size,
                     &F(first, panel_begin), F.rows, 0.0, product.data(), trailing_size);
 
-        for (Int j = 0; j < trailing_size; ++j) {
+        for (Int j = 0; j < trailing_cols; ++j) {
             for (Int i = j; i < trailing_size; ++i) {
                 F(first + i, first + j) -=
                     product[static_cast< size_t >(j) * static_cast< size_t >(trailing_size) +
@@ -512,7 +513,7 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
 #else
         (void)scaled_panel;
         (void)product;
-        for (Int j = first; j < F.rows; ++j) {
+        for (Int j = first; j < F.cols; ++j) {
             for (Int i = j; i < F.rows; ++i) {
                 double update = 0.0;
                 for (Int k = panel_begin; k < panel_end; ++k) {
@@ -819,13 +820,9 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
             return;
         }
 
-        // The numeric supernodal path assembles square fronts, including
-        // update/update blocks. Tall, narrow panels repeatedly pay for those
-        // blocks without retaining them. Intensity alone mistakes this extra
-        // work for useful dense computation. Prefer simplicial when square
-        // front storage exceeds useful panel storage by more than fourfold.
-        // Keep the mandatory supernodal policies above for pivoting/storage
-        // modes that the simplicial backend does not implement.
+        // The square-front to panel ratio measures how tall and narrow
+        // the panels are. Such panels still spend disproportionate time
+        // mapping contributor rows even with rectangular numeric updates.
         m_symbolic_builder->m_backend =
             intensity > m_supernodalThreshold && frontal_storage <= 4 * panel_storage
                 ? SymbolicLDLT::Backend::Supernodal
@@ -893,7 +890,9 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
             const Int row_end = m_symbolic->m_supernode_row_ptr[si + 1];
             const Int fsize = row_end - row_begin;
 
-            m_front.resize(fsize, fsize);
+            // Left-looking assembly only consumes pivot columns. BK still
+            // requires a square workspace for symmetric row/column swaps.
+            m_front.resize(fsize, m_factors.intranodal_pivoted ? fsize : npiv);
             for (Int local = 0; local < fsize; ++local) {
                 const Int global =
                     m_symbolic->m_supernode_rows[static_cast< size_t >(row_begin + local)];
@@ -947,8 +946,30 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
                     if (local >= 0)
                         m_mappedPanelRows.emplace_back(dlocal, local);
                 }
-                if (m_mappedPanelRows.empty())
+                // Descendant rows are sorted, so the shared pivot rows form
+                // a prefix. Later columns are assembled in their own fronts.
+                Int shared = 0;
+                for (const auto& entry : m_mappedPanelRows) {
+                    if (entry.second >= F.cols) break;
+                    ++shared;
+                }
+                if (shared == 0)
                     continue;
+
+                // A single descendant column contributes a rank-one update.
+                // Avoid packing and dispatching a matrix multiply for it.
+                if (dwidth == 1) {
+                    const double d = m_factors.D[static_cast<size_t>(dlo)];
+                    for (Int j = 0; j < shared; ++j) {
+                        const auto [dj, lj] = m_mappedPanelRows[j];
+                        const double v = d * panel[dj];
+                        for (size_t i = j; i < m_mappedPanelRows.size(); ++i) {
+                            const auto [di, li] = m_mappedPanelRows[i];
+                            F(li, lj) -= panel[di] * v;
+                        }
+                    }
+                    continue;
+                }
 
 #if defined(LINSYS_HAS_BLAS)
                 const Int mapped = static_cast< Int >(m_mappedPanelRows.size());
@@ -956,7 +977,7 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
                                      static_cast< size_t >(dwidth));
                 m_scaledUpdatePanel.resize(static_cast< size_t >(mapped) *
                                            static_cast< size_t >(dwidth));
-                m_updateProduct.resize(static_cast< size_t >(mapped) *
+                m_updateProduct.resize(static_cast< size_t >(shared) *
                                        static_cast< size_t >(mapped));
                 for (Int k = 0; k < dwidth; ++k) {
                     const bool two_by_two =
@@ -999,10 +1020,10 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
                         ++k;
                 }
                 cblas_dgemm(CblasColMajor, CblasNoTrans, CblasTrans, mapped,
-                            mapped, dwidth, 1.0, m_scaledUpdatePanel.data(),
+                            shared, dwidth, 1.0, m_scaledUpdatePanel.data(),
                             mapped, m_updatePanel.data(), mapped, 0.0,
                             m_updateProduct.data(), mapped);
-                for (Int j = 0; j < mapped; ++j) {
+                for (Int j = 0; j < shared; ++j) {
                     const Int local_j =
                         m_mappedPanelRows[static_cast< size_t >(j)].second;
                     for (Int i = 0; i < mapped; ++i) {
@@ -1014,7 +1035,7 @@ template < typename Scalar = Real, typename Index = Int > class SupernodalLDLT {
                     }
                 }
 #else
-                for (size_t jb = 0; jb < m_mappedPanelRows.size(); ++jb) {
+                for (size_t jb = 0; jb < static_cast< size_t >(shared); ++jb) {
                     const auto [drow_j, local_j] = m_mappedPanelRows[jb];
                     for (size_t ib = jb; ib < m_mappedPanelRows.size(); ++ib) {
                         const auto [drow_i, local_i] = m_mappedPanelRows[ib];

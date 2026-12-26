@@ -322,3 +322,50 @@ def test_klu_block_triangular_components_and_solve(storage, transpose, scaled_ro
     factor.compute(matrix)
     assert factor.info()["nblocks"] == 3
     np.testing.assert_allclose(factor.solve(rhs, transpose=transpose), result["x"], rtol=1e-12, atol=0)
+
+
+@pytest.mark.parametrize("scaling", [0, 1, 2])
+@pytest.mark.parametrize("seed", [17, 91, 313])
+def test_sparse_fill_with_row_pivots_and_reuse(scaling, seed):
+    import klu
+    import scipy.sparse as sp
+
+    rng = np.random.default_rng(seed)
+    n = 121
+    # A permuted, strictly diagonally dominant grid with nonsymmetric weights.
+    line = sp.diags([1., 1.], [-1, 1], shape=(11, 11))
+    grid = sp.kronsum(line, line, format="csc")
+    grid.data[:] = rng.uniform(-1., 1., grid.nnz)
+    matrix = (grid + 5 * sp.eye(n))[rng.permutation(n), :].tocsc()
+    factor = klu.Factorization(pivot_tolerance=1., row_scaling=scaling)
+    for shift in (0., 0.25):
+        updated = matrix.copy()
+        updated.data[np.abs(updated.data) > 4.] += shift
+        factor.compute(updated)
+        for transpose in (False, True):
+            expected = rng.normal(size=n)
+            rhs = (updated.T if transpose else updated) @ expected
+            actual = factor.solve(rhs, transpose=transpose, refine_steps=0)
+            np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-11)
+    assert factor.info()["symbolic_analyses"] == 1
+
+
+@pytest.mark.parametrize("n", [2, 130])
+@pytest.mark.parametrize("tolerance", [0., 1e-25])
+def test_klu_retries_unstable_diagonal_preference(n, tolerance):
+    import klu
+    import scipy.sparse as sp
+
+    # The first diagonal would cause a multiplier of 1e20 and erase the
+    # small term in the Schur complement. Exercise both numeric kernels.
+    matrix = sp.eye(n, format="lil")
+    matrix[0, 0] = 1e-20
+    matrix[0, 1] = matrix[1, 0] = 1.
+    matrix = matrix.tocsc()
+    factor = klu.Factorization(pivot_tolerance=tolerance)
+    factor.compute(matrix)
+    expected = np.linspace(1., 2., n)
+    for transpose in (False, True):
+        rhs = (matrix.T if transpose else matrix) @ expected
+        actual = factor.solve(rhs, transpose=transpose, refine_steps=0)
+        np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-14)

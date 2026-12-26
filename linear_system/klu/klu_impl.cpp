@@ -3,10 +3,11 @@
 #include "linear_system/klu/klu.h"
 
 #include <algorithm>
+#include <bit>
+#include <cstdint>
 #include <cmath>
 #include <limits>
 #include <numeric>
-#include <map>
 #include <set>
 #include <functional>
 #include <queue>
@@ -101,94 +102,241 @@ LUResult lu_factorize_dense(int n,
     return result;
 }
 
-// Sparse row elimination with column incidence sets. No n-by-n allocation.
+// Left-looking sparse LU. Keep workspace and L entries in the original
+// (symbolically ordered) row numbering so pivot swaps only change two indices.
 LUResult lu_factorize_sparse(int n,
-    const std::vector<std::vector<std::pair<int,double>>>& columns, double tolerance, int scaling) {
+                             const std::vector< std::vector< std::pair< int, double > > >& columns,
+                             double tolerance, int scaling) {
     LUResult result;
-    result.lnz = result.unz = 0;
-    result.permutation.resize(n);
-    std::iota(result.permutation.begin(), result.permutation.end(), 0);
-    std::vector<std::map<int,double>> rows(n);
-    std::vector<std::set<int>> column_rows(n);
-    for (int j=0;j<n;++j) for (const auto& [i,value] : columns[j]) {
-        rows[i][j] += value;
-        if (!std::isfinite(rows[i][j])) throw std::runtime_error("KLU: entry sum overflow");
+    auto& perm = result.permutation;
+    perm.resize(n);
+    std::iota(perm.begin(), perm.end(), 0);
+    auto position = perm;
+    std::vector< double > x(n);
+    std::vector< int > input_rows, touched, mark(n, -1);
+    std::vector< long double > norms(n);
+    // Sum duplicates before computing row scales, including for unsorted CSC.
+    for (int j = 0; j < n; ++j) {
+        touched.clear();
+        for (auto [i, a] : columns[j]) {
+            if (mark[i] != j) {
+                mark[i] = j;
+                touched.push_back(i);
+                x[i] = 0.;
+            }
+            x[i] += a;
+            if (!std::isfinite(x[i]))
+                throw std::runtime_error("KLU: entry sum overflow");
+        }
+        for (int i : touched) {
+            const long double magnitude = std::abs(x[i]);
+            if (scaling == 1)
+                norms[i] += magnitude;
+            else if (scaling == 2)
+                norms[i] = std::max(norms[i], magnitude);
+        }
     }
-    result.row_scale.assign(n,1.);
-    for (int i=0;i<n;++i) {
-        long double norm=0.;
-        for(const auto& [j,value] : rows[i]) {
-            if(scaling==1) norm+=std::abs(static_cast<long double>(value));
-            else if(scaling==2) norm=std::max(norm,std::abs(static_cast<long double>(value)));
+    result.row_scale.assign(n, 1.);
+    for (int i = 0; i < n; ++i)
+        if (norms[i] > 0.)
+            result.row_scale[i] = static_cast< double >(std::min(
+                norms[i], static_cast< long double >(std::numeric_limits< double >::max())));
+
+    std::fill(mark.begin(), mark.end(), -1);
+    std::vector< std::vector< std::pair< int, double > > > lower(n);
+    // If a column's strict L pattern is contained in the previous one,
+    // consecutive updates can reuse the already-discovered workspace rows.
+    std::vector<int> last_lower(n, -1);
+    std::vector<char> nested(n, false), panel_start(n, false);
+    std::vector<int> offset(n);
+    std::vector<std::pair<int, double>> aligned;
+    int run = 0;
+    // Queue one index per nonempty word. Nearby pivot rows share a heap
+    // entry, with the lowest bit preserving the scalar elimination order.
+    std::vector<std::uint64_t> bits((static_cast<size_t>(n) + 63) / 64);
+    std::priority_queue<int, std::vector<int>, std::greater<int>> pending;
+    result.Up.push_back(0);
+    result.Lp.assign(n + 1, 0);
+    for (int j = 0; j < n; ++j) {
+        touched.clear();
+        auto touch = [&](int i) {
+            if (mark[i] == j)
+                return;
+            mark[i] = j;
+            x[i] = 0.;
+            if (position[i] < j) {
+                const int word = position[i] / 64;
+                if (!bits[word]) pending.push(word);
+                bits[word] |= std::uint64_t{1} << (position[i] % 64);
+            } else {
+                touched.push_back(i);
+            }
+        };
+        input_rows.clear();
+        for (auto [i, a] : columns[j]) {
+            if (mark[i] != j)
+                input_rows.push_back(i);
+            touch(i);
+            x[i] += a;
         }
-        if(norm>0.) result.row_scale[i]=static_cast<double>(std::min(norm,
-            static_cast<long double>(std::numeric_limits<double>::max())));
-        for(auto it=rows[i].begin();it!=rows[i].end();) {
-            it->second/=result.row_scale[i];
-            if(it->second==0.) it=rows[i].erase(it);
-            else { column_rows[it->first].insert(i); ++it; }
-        }
-    }
-    for(int j=0;j<n;++j) {
-        int pivot=j;
-        double largest=0.;
-        for(auto it=column_rows[j].lower_bound(j);it!=column_rows[j].end();++it) {
-            const double value=std::abs(rows[*it].at(j));
-            if(value>largest) {largest=value;pivot=*it;}
-        }
-        if(largest==0.) throw std::runtime_error("KLU: singular matrix");
-        const auto diagonal=rows[j].find(j);
-        if(diagonal!=rows[j].end() && std::abs(diagonal->second)/largest>=tolerance) pivot=j;
-        if(pivot!=j) {
-            // Remove old incidence for these two rows, swap all multipliers,
-            // and restore incidence only for columns still awaiting elimination.
-            for(int row : {j,pivot}) for(const auto& [k,value] : rows[row])
-                if(k>=j) column_rows[k].erase(row);
-            rows[j].swap(rows[pivot]);
-            std::swap(result.permutation[j],result.permutation[pivot]);
-            for(int row : {j,pivot}) for(const auto& [k,value] : rows[row])
-                if(k>=j) column_rows[k].insert(row);
-        }
-        const double d=rows[j].at(j);
-        const std::vector<int> affected(column_rows[j].upper_bound(j),column_rows[j].end());
-        for(int i : affected) {
-            const double multiplier=rows[i].at(j)/d;
-            if(!std::isfinite(multiplier)) throw std::runtime_error("KLU: nonfinite multiplier");
-            if(multiplier==0.) rows[i].erase(j);
-            else rows[i][j]=multiplier;
-            for(auto entry=rows[j].upper_bound(j);entry!=rows[j].end();++entry) {
-                const int k=entry->first;
-                auto target=rows[i].find(k);
-                const double previous=target==rows[i].end()?0.:target->second;
-                const double value=std::fma(-multiplier,entry->second,previous);
-                if(!std::isfinite(value)) throw std::runtime_error("KLU: nonfinite elimination update");
-                if(value==0.) {
-                    if(target!=rows[i].end()) rows[i].erase(target);
-                    column_rows[k].erase(i);
-                } else {
-                    rows[i][k]=value;
-                    column_rows[k].insert(i);
+        for (int i : input_rows)
+            x[i] /= result.row_scale[i];
+
+        // Each L column can only reach later pivots. Processing in increasing
+        // order therefore finalizes each U entry once, even with cancellation.
+        int previous = -2;
+        while (!pending.empty()) {
+            const int word = pending.top();
+            const int k = 64 * word + std::countr_zero(bits[word]);
+            bits[word] &= bits[word] - 1;
+            if (!bits[word]) pending.pop();
+            const double u = x[perm[k]];
+            // Check each accumulated value once on consumption. A nonfinite
+            // accumulator cannot become finite through subsequent FMAs.
+            if (!std::isfinite(u))
+                throw std::runtime_error("KLU: nonfinite elimination update");
+            if (u == 0.)
+                continue;
+            result.Ui.push_back(k);
+            result.Ux.push_back(u);
+            if (panel_start[k]) {
+                // The four pivot rows form a unit lower triangular block.
+                // Consume their U entries in scalar order, leaving zero for
+                // any queued pivot that will be visited again.
+                const auto& a = lower[k];
+                const auto& b = lower[k + 1];
+                const auto& c = lower[k + 2];
+                const auto& e = lower[k + 3];
+                if (previous != k - 1 || !nested[k])
+                    for (const auto& entry : e) touch(entry.first);
+                auto initial = [&](int col) {
+                    const int i = perm[col];
+                    return mark[i] == j ? x[i] : 0.;
+                };
+                auto take = [&](int col, double value) {
+                    if (!std::isfinite(value))
+                        throw std::runtime_error("KLU: nonfinite elimination update");
+                    if (value != 0.) {
+                        result.Ui.push_back(col);
+                        result.Ux.push_back(value);
+                    }
+                    x[perm[col]] = 0.;
+                    return value;
+                };
+                const double u1 = take(k + 1, std::fma(-a[0].second, u, initial(k + 1)));
+                const double u2 = take(k + 2, std::fma(-b[0].second, u1,
+                    std::fma(-a[1].second, u, initial(k + 2))));
+                const double u3 = take(k + 3, std::fma(-c[0].second, u2,
+                    std::fma(-b[1].second, u1, std::fma(-a[2].second, u, initial(k + 3)))));
+                // Clear k+1 through k+3 in this word. Across a word boundary
+                // the zeroed workspace entries make queued pivots no-ops.
+                if (!pending.empty() && pending.top() == word) {
+                    bits[word] &= ~(std::uint64_t{0b1110} << (k % 64));
+                    if (!bits[word]) pending.pop();
+                }
+                for (size_t r = 0; r < e.size(); ++r) {
+                    double& v = x[e[r].first];
+                    v = std::fma(-a[r + 3].second, u, v);
+                    v = std::fma(-b[r + 2].second, u1, v);
+                    v = std::fma(-c[r + 1].second, u2, v);
+                    v = std::fma(-e[r].second, u3, v);
+                }
+                previous = k + 3;
+                continue;
+            }
+            if (previous == k - 1 && nested[k]) {
+                for (auto [i, l] : lower[k])
+                    x[i] = std::fma(-l, u, x[i]);
+            } else {
+                for (auto [i, l] : lower[k]) {
+                    touch(i);
+                    x[i] = std::fma(-l, u, x[i]);
                 }
             }
+            previous = k;
         }
-        column_rows[j].clear();
-    }
-    std::vector<std::vector<std::pair<int,double>>> upper(n);
-    result.Lp={0}; result.Up={0};
-    for(int i=0;i<n;++i) {
-        for(const auto& [j,value] : rows[i]) {
-            if(j<i) {result.Li.push_back(j);result.Lx.push_back(value);}
-            else upper[j].push_back({i,value});
+        int pivot = j;
+        double largest = 0.;
+        for (int i : touched) {
+            const double value = std::abs(x[i]);
+            if (!std::isfinite(value))
+                throw std::runtime_error("KLU: nonfinite elimination update");
+            if (value > largest || (value == largest && position[i] < pivot)) {
+                largest = value;
+                pivot = position[i];
+            }
         }
-        result.Lp.push_back(static_cast<int>(result.Li.size()));
-        result.Udiag.push_back(rows[i].at(i));
+        if (largest == 0.)
+            throw std::runtime_error("KLU: singular matrix");
+        const int diagonal = perm[j];
+        if (mark[diagonal] == j && x[diagonal] != 0. &&
+            std::abs(x[diagonal]) / largest >= tolerance)
+            pivot = j;
+        std::swap(perm[j], perm[pivot]);
+        position[perm[j]] = j;
+        position[perm[pivot]] = pivot;
+        const double d = x[perm[j]];
+        result.Udiag.push_back(d);
+        result.Ui.push_back(j);
+        result.Ux.push_back(d);
+        result.Up.push_back(static_cast< int >(result.Ui.size()));
+        lower[j].reserve(touched.size() - 1);
+        nested[j] = j > 0;
+        for (int i : touched) {
+            if (i == perm[j])
+                continue;
+            const double l = x[i] / d;
+            if (!std::isfinite(l))
+                throw std::runtime_error("KLU: nonfinite multiplier");
+            if (l != 0.) {
+                nested[j] &= last_lower[i] == j - 1;
+                last_lower[i] = j;
+                lower[j].emplace_back(i, l);
+            }
+        }
+
+        // Detect exact supernodes after pivoting. Each successive column
+        // must remove just its own pivot from the previous strict L pattern.
+        if (run && nested[j] && last_lower[perm[j]] == j - 1 &&
+            lower[j - 1].size() == lower[j].size() + 1)
+            ++run;
+        else
+            run = 1;
+        // Keep short tails scalar to avoid paying for alignment on tiny blocks.
+        if (run == 4 && lower[j].size() >= 12) {
+            const int first = j - 3;
+            panel_start[first] = true;
+            // Align the three pivot entries followed by the common tail.
+            // Row labels are original indices, so later swaps preserve it.
+            for (int t = 1; t <= 3; ++t) offset[perm[first + t]] = t - 1;
+            int dest = 3;
+            for (const auto& entry : lower[j]) offset[entry.first] = dest++;
+            for (int col = first; col < j; ++col) {
+                auto& entries = lower[col];
+                aligned.resize(entries.size());
+                for (const auto& entry : entries)
+                    aligned[offset[entry.first] - (col - first)] = entry;
+                entries.swap(aligned);
+            }
+            run = 0;
+        }
     }
-    for(int j=0;j<n;++j) {
-        for(const auto& [i,value] : upper[j]) {result.Ui.push_back(i);result.Ux.push_back(value);}
-        result.Up.push_back(static_cast<int>(result.Ui.size()));
-    }
-    result.lnz=static_cast<int>(result.Li.size());
-    result.unz=static_cast<int>(result.Ui.size());
+    // The solve kernels expect strict L by final pivot row, sorted by column.
+    for (const auto& col : lower)
+        for (auto [i, l] : col)
+            ++result.Lp[position[i] + 1];
+    std::partial_sum(result.Lp.begin(), result.Lp.end(), result.Lp.begin());
+    auto next = result.Lp;
+    result.lnz = result.Lp.back();
+    result.Li.resize(result.lnz);
+    result.Lx.resize(result.lnz);
+    for (int j = 0; j < n; ++j)
+        for (auto [i, l] : lower[j]) {
+            const int p = next[position[i]]++;
+            result.Li[p] = j;
+            result.Lx[p] = l;
+        }
+    result.unz = static_cast< int >(result.Ui.size());
     return result;
 }
 
@@ -198,9 +346,24 @@ LUResult lu_factorize_simple(int n,
     for(const auto& column : columns) entries+=column.size();
     // Retain the contiguous kernel for dense input; sparse input tracks fill
     // explicitly and allocates storage proportional to the evolving factors.
-    if(static_cast<long double>(entries) > .25L*n*n)
-        return lu_factorize_dense(n,columns,tolerance,scaling);
-    return lu_factorize_sparse(n,columns,tolerance,scaling);
+    const bool dense = static_cast<long double>(entries) > .25L*n*n;
+    auto factor = [&](double threshold) {
+        return dense ? lu_factorize_dense(n, columns, threshold, scaling)
+                     : lu_factorize_sparse(n, columns, threshold, scaling);
+    };
+    // A permissive diagonal preference may amplify roundoff catastrophically.
+    // Retry with partial pivoting if the multipliers exceed the bound
+    // guaranteed by the default threshold, or elimination breaks down.
+    if (tolerance >= 0.01) return factor(tolerance);
+    try {
+        auto result = factor(tolerance);
+        if (std::all_of(result.Lx.begin(), result.Lx.end(),
+                        [](double v) { return std::abs(v) <= 100.; }))
+            return result;
+    } catch (const std::runtime_error&) {
+        // A genuine singularity will also fail with partial pivoting.
+    }
+    return factor(1.);
 }
 
 } // namespace
@@ -448,46 +611,71 @@ std::vector<double> Solver::solveRefined(const SparseCSC<int>& A, const NumericR
 
 BTFResult Solver::decompose_btf(const SparseCSC<int>& A) const {
     const int n=A.n;
-    std::vector<std::vector<int>> graph(n), reverse(n);
-    for(int j=0;j<n;++j) for(int p=A.Ap[j];p<A.Ap[j+1];++p) {
-        const int i=A.Ai[p];
-        if(i!=j) {graph[i].push_back(j);reverse[j].push_back(i);}
-    }
+    // CSC already stores the reverse graph. Build only the forward CSR
+    // and reuse both DFS stacks across disconnected components.
+    std::vector<int> offsets(n + 1, 0);
+    for (int row : A.Ai) ++offsets[row + 1];
+    std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
+    auto cursor = offsets;
+    std::vector<int> edges(A.Ai.size());
+    for (int j = 0; j < n; ++j)
+        for (int p = A.Ap[j]; p < A.Ap[j + 1]; ++p)
+            edges[cursor[A.Ai[p]]++] = j;
+
     // Iterative Kosaraju avoids recursion depth proportional to matrix size.
-    std::vector<bool> visited(n,false);
-    std::vector<int> finish;
-    for(int root=0;root<n;++root) {
-        if(visited[root]) continue;
-        visited[root]=true;
-        std::vector<std::pair<int,size_t>> stack{{root,0}};
-        while(!stack.empty()) {
-            const int node=stack.back().first;
-            auto& next=stack.back().second;
-            if(next<graph[node].size()) {
-                const int child=graph[node][next++];
-                if(!visited[child]) {visited[child]=true;stack.push_back({child,0});}
-            } else {finish.push_back(node);stack.pop_back();}
+    std::vector<bool> visited(n, false);
+    std::vector<int> finish, stack;
+    finish.reserve(n);
+    stack.reserve(n);
+    cursor = offsets;
+    for (int root = 0; root < n; ++root) {
+        if (visited[root]) continue;
+        visited[root] = true;
+        stack.push_back(root);
+        while (!stack.empty()) {
+            const int node = stack.back();
+            if (cursor[node] == offsets[node + 1]) {
+                finish.push_back(node);
+                stack.pop_back();
+                continue;
+            }
+            const int child = edges[cursor[node]++];
+            if (!visited[child]) {
+                visited[child] = true;
+                stack.push_back(child);
+            }
         }
     }
-    std::vector<int> component(n,-1);
-    std::vector<std::vector<int>> members;
-    for(auto it=finish.rbegin();it!=finish.rend();++it) {
-        if(component[*it]>=0) continue;
-        const int id=static_cast<int>(members.size());
-        members.emplace_back();
-        std::vector<int> stack{*it}; component[*it]=id;
-        while(!stack.empty()) {
-            const int node=stack.back();stack.pop_back();members[id].push_back(node);
-            for(int child:reverse[node]) if(component[child]<0) {component[child]=id;stack.push_back(child);}
+    std::vector<int> component(n, -1);
+    int count = 0;
+    for (auto it = finish.rbegin(); it != finish.rend(); ++it) {
+        if (component[*it] >= 0) continue;
+        const int id = count++;
+        stack.push_back(*it);
+        component[*it] = id;
+        while (!stack.empty()) {
+            const int node = stack.back();
+            stack.pop_back();
+            for (int p = A.Ap[node]; p < A.Ap[node + 1]; ++p) {
+                const int child = A.Ai[p];
+                if (component[child] >= 0) continue;
+                component[child] = id;
+                stack.push_back(child);
+            }
         }
-        std::sort(members[id].begin(),members[id].end());
     }
-    const int count=static_cast<int>(members.size());
+    // Preserve the deterministic ascending order within each block.
+    std::vector<std::vector<int>> members(count);
+    for (int i = 0; i < n; ++i) members[component[i]].push_back(i);
     std::vector<std::set<int>> dag(count);
     std::vector<int> indegree(count,0);
-    for(int i=0;i<n;++i) for(int j:graph[i])
-        if(component[i]!=component[j] && dag[component[i]].insert(component[j]).second)
-            ++indegree[component[j]];
+    for (int j = 0; j < n; ++j) {
+        for (int p = A.Ap[j]; p < A.Ap[j + 1]; ++p) {
+            const int i = A.Ai[p];
+            if (component[i] != component[j] && dag[component[i]].insert(component[j]).second)
+                ++indegree[component[j]];
+        }
+    }
     std::priority_queue<std::pair<int,int>,std::vector<std::pair<int,int>>,
                         std::greater<std::pair<int,int>>> ready;
     for(int id=0;id<count;++id) if(indegree[id]==0) ready.push({members[id].front(),id});
